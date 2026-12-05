@@ -6,7 +6,7 @@ note: >
   mdview tab and Claude Code status for every tab in the window, with Enter to jump to the
   selected one.
 status: accepted
-last_updated: 2026-10-18
+last_updated: 2026-12-05
 
 phases:
   - name: "Phase 1 — transport spike: reach the iTerm2 API from Rust"
@@ -67,6 +67,11 @@ phases:
   - name: "Phase 12 — ready is not idle: work left running in the background"
     reviewed: 2026-10-18
     shipped: 2026-10-18
+    cut: null
+    by: null
+  - name: "Phase 13 — a status only from the pane it names"
+    reviewed: 2026-12-05
+    shipped: null
     cut: null
     by: null
 
@@ -346,6 +351,11 @@ status file. The UUID is what joins a status file to a row; the Claude session i
 lets one pane's successive sessions be told apart. The window/tab/pane prefix is
 deliberately **not** the join key — it encodes a position, and positions change when tabs
 are reordered or moved between windows.
+
+**CORRECTED 2026-12-05 (Phase 13, §2.21).** "The hook script runs inside the pane" is not
+given. `TERM_SESSION_ID` is inherited by anything started from a pane, wherever it then runs,
+so a session can carry a pane's id without being in it. The id still says which pane; §2.21
+adds the check that it can be believed.
 
 This join inherits §2.1's unverified identity claim: it works only if that UUID is the
 API's session id. **Phase 1 settles it and writes the answer back into this section** —
@@ -1487,6 +1497,121 @@ path its command line sources (observed 2026-10-18), but that path is Claude Cod
 detail, a monitor or subagent is not a shell, and the hook is told the answer in a documented
 field. And no change to `waiting`, `working` or `stale`.
 
+### 2.21 Which pane a session is in (decision, recorded — added by Phase 13)
+
+§2.4 says "the hook script runs *inside the pane*", and takes the pane's identity from
+`TERM_SESSION_ID`. **The first half does not follow from the second.** An environment variable
+is inherited by every descendant, wherever that descendant runs. Observed 2026-12-05 on oko
+0.5.0: `oko --follow` published a tab holding only a `zsh` as `claude: true, status: "ready"`.
+The session behind it was the VS Code extension, in a VS Code launched from that tab with
+`code .`, carrying the tab's `TERM_SESSION_ID`.
+
+**The rule: a status is written for a pane only if the session is running in a pane iTerm2
+opened.** `TERM_SESSION_ID` still says *which* pane; what is new is a check that the variable
+can be believed. Let `C` be the Claude Code process, `L` the leader of `C`'s POSIX session
+(`getsid(C)`), and `P` the parent of `L`. **The session is in its pane iff `P` is iTerm2**:
+its process name is `iTerm2`, or begins `iTermServer`. iTerm2 starts every pane as a new POSIX
+session whose leader it parents, and everything run in that pane stays in that session unless
+it deliberately leaves — which is what each case below does.
+
+**Measured 2026-12-05** (OQ-20), Claude Code 2.1.337 and, for VS Code, extension 2.1.336;
+iTerm2 3.7.9; macOS, arm64:
+
+| how `claude` was started | `C`'s terminal | `L` | `P`'s process name | 0.5.0 writes under |
+|---|---|---|---|---|
+| by hand in an iTerm2 pane (five live sessions) | the pane's | `login`, root | `iTermServer-3.7` | its own pane |
+| VS Code extension, VS Code launched from a tab | none | `launchd` (pid 1) | none (pid 0) | **that tab** — the report |
+| VS Code integrated terminal (the shell measured, not `claude`) | VS Code's own | the shell | `Code Helper` | not measured (OQ-21) |
+| `claude -p` from another Claude's Bash tool | none | the tool's `zsh` | `2.1.337`, the parent Claude | **the parent's pane** |
+| under `script` (a nested pseudo-terminal) | its own | the wrapped shell | `script` | the pane the id names |
+| under `screen` | `screen`'s | `login` | `screen` | the pane the server was started from |
+| under `tmux` | `tmux`'s | the pane's shell | `tmux` | the pane the server was started from |
+| `claude --bg` | the daemon's own | `claude` itself | `2.1.337`, the daemon's pty host | the pane that started it |
+
+The names are what `proc_pidinfo` reports, which is not what `ps` prints: the native Claude
+Code build's process name is its version number.
+
+**The third row of damage is worse than a false row.** A status file was seeded for a made-up
+pane id, owned by a session `the-parent`, and a `claude -p` was run with that id in its
+environment: **afterwards the file did not exist.** The child's `SessionStart` overwrote it
+with its own session id, and its `SessionEnd` then deleted what it now owned. A Claude that
+runs a headless Claude from its Bash tool erases its own row.
+
+**What is done with the answer.** The check has three outcomes, and only an event that would
+*write* asks:
+
+| outcome | when | an event that writes | `SessionEnd` |
+|---|---|---|---|
+| **in the pane** | `P` is iTerm2 | writes, as today | deletes if owned, as today |
+| **elsewhere** | the lookups answer, and `P` is not iTerm2, or is pid 1 or 0 | writes nothing, and **deletes the pane's file if this session owns it** | deletes if owned |
+| **unknown** | `CLAUDE_PID` is unset or unreadable, or a lookup fails | writes nothing, deletes nothing | deletes if owned |
+
+**The delete on "elsewhere" is what repairs the files already written wrongly.**
+`src/iterm/watch.rs:sweep_status` removes only files whose pane is gone, so a wrong file sits
+on an open tab until its session ends. With this, the first event the foreign session fires
+under the fixed hook removes it — `src/status.rs:remove_if_owned` can only ever remove the
+caller's own, so a real session sharing the pane is untouched. A foreign session that fires
+nothing again keeps its file until it ends; `rm ~/.oko/status/<uuid>.json` is the manual
+answer, and not worth code. **`SessionEnd` is never gated**, because an owned-only delete is
+safe from anywhere. "Unknown" deletes nothing because it is not evidence about where the
+session is.
+
+**`C` is `CLAUDE_PID`**, which Claude Code documents as its own process id, set in hook
+subprocesses from v2.1.214 (`code.claude.com/docs/en/env-vars`, read 2026-12-05). The hook's
+own process cannot answer: the same documentation says command hooks "run in their own session
+without a controlling terminal", and it was measured — no `ttyname` on any standard
+descriptor, `/dev/tty` unopenable, a session of the hook's own. **An older Claude Code sets no
+`CLAUDE_PID` and gets no status at all.** Falling back to the hook's parent would depend on
+how `sh -c` happens to execute a command, and falling back to 0.5.0's behaviour would keep the
+bug for exactly the users nobody can test.
+
+**Why not the alternatives.**
+
+- **Skip `CLAUDE_CODE_ENTRYPOINT=claude-vscode`.** Not on the env-vars page as read, and it
+  covers one row of the table: `claude --bg` reports `cli`, the same as a hand-started session.
+- **Require `C` to have a controlling terminal.** Catches the extension and the Bash tool, and
+  passes every multiplexer, nested terminal and background session — each has one.
+- **Compare `C`'s tty with the iTerm2 session's `tty`.** Exact, but the hook would have to ask
+  iTerm2: a socket, an authorization cookie and an `osascript` on every tool call (§2.1), in a
+  binary that deliberately has no `iterm` module. The reader could compare instead, from a tty
+  written into the file — but then the wrong file is still written, still overwrites the right
+  one, and every dashboard needs the change.
+- **Require iTerm2 anywhere in the ancestry.** Passes the VS Code terminal of a VS Code that
+  was not reparented, a terminal emulator started from a pane, and any nested terminal a Claude
+  builds from its own Bash tool.
+- **List the hosts to refuse** (`tmux`, `SCREEN`, `Code Helper`, …). Fails open on every host
+  not yet thought of.
+
+**Cost.** Three kernel lookups — `getsid`, and `proc_pidinfo(PROC_PIDT_SHORTBSDINFO)` on `L`
+and on `P` — timed at **1.6 µs** together in a C loop of 1,000, against a hook that is already
+a process spawn per event. No subprocess, no new dependency (`libc` is already one). The short
+form is the one that matters: `L` is `login`, owned by root, where `PROC_PIDTBSDINFO` was
+measured to fail with `Operation not permitted` and `PROC_PIDT_SHORTBSDINFO` to answer.
+
+**What is given up, each on purpose.** The failure direction is a missing status, never one on
+the wrong row.
+
+- **`claude` under `tmux` or `screen` shows no status**, including in the very pane the server
+  was started from, where 0.5.0 happened to be right until the client was detached. §2.3's
+  OQ-4 and `rules/claude-status.md` already say a `tmux` pane writes no file; that was never
+  true, and now is.
+- **So does `claude` under anything else that allocates its own pseudo-terminal inside a
+  pane** — `script`, `asciinema`, a shell wrapper that proxies the terminal.
+- **A background session shows none**, attached or not: it runs under the daemon.
+- **The rule leans on iTerm2's process names.** A release that renamed `iTermServer` would take
+  every status away at once — loud, and fixed in one literal.
+
+**An older Claude Code nested under a newer one is judged by its parent.** Bash tool commands
+are handed `CLAUDE_PID` too, so a pre-2.1.214 `claude` started from one inherits the parent's,
+passes, and writes over the parent's file. It takes two versions side by side; not handled.
+
+**What it does not catch** (OQ-22): a Claude started by something that stays in the pane's
+session — an MCP stdio server (measured to share its Claude's session and terminal), or a
+script of the user's own driving the Agent SDK. The second is arguably in the pane. The first
+can still overwrite its parent's status.
+
+**A human's `claude -p` in a pane is still reported**: it is running there.
+
 ## 3. Open questions
 
 - **OQ-1 — How does a Rust binary reach the iTerm2 API?** **RESOLVED 2026-08-14 by Phase
@@ -1635,6 +1760,10 @@ field. And no change to `waiting`, `working` or `stale`.
   A pane where `TERM_SESSION_ID` is unset — Claude Code in Terminal.app, or under tmux —
   has no iTerm2 identity to join on, so the hook writes **no file at all** rather than one
   nothing can ever match or sweep.
+
+  **CORRECTED 2026-12-05 (Phase 13, §2.21).** Half of that is false. A `tmux` pane inherits the
+  `TERM_SESSION_ID` of whichever pane started the server, so 0.5.0 writes a file under that
+  one. Phase 13 is what makes "under tmux, no file" true.
 
   **CORRECTED 2026-08-15 (Phase 4, §2.12).** Mechanism (c)'s accepted cost — "one quiet
   15-minute build goes stale mid-work" — stops being the shipped behaviour when Phase 4
@@ -2190,6 +2319,32 @@ field. And no change to `waiting`, `working` or `stale`.
   anything fires at all. **(a) and (b) decide whether the design holds**: a completion that
   wakes the agent and ends in no `Stop` leaves every such row `background` until a human acts,
   which is today's lie inverted. **(c) decides only how the first hole in §2.20 is worded.**
+
+- **OQ-20 — What can a hook see of where its session runs, and what tells the cases apart?**
+  **RESOLVED 2026-12-05, before Phase 13 was written: nothing of its own; its Claude's session
+  leader's parent.** Measured with a capture hook added by `--settings`, never to the global
+  file, each Claude handed a made-up `TERM_SESSION_ID` so that what the real `oko-hook` wrote
+  landed on no tab. The hook process: no terminal on 0–2, `/dev/tty` "Device not configured",
+  its own session, `CLAUDE_PID` naming its parent. §2.21's table is the result, taken with
+  `claude -p` under `script`, `screen` and `tmux`, with `claude --bg` from this repository, and
+  with a C reader over the live processes for the five hand-started sessions and the VS Code
+  rows. Every capture's `TERM_SESSION_ID` reached the hook intact,
+  and a variable set on the `claude --bg` command line reached its hooks, with no daemon
+  already running. **Interactive hooks were not
+  captured separately**: the documented behaviour and the five live sessions' structure are what
+  stand for them, and Phase 13's gate check 1 is where one is seen to pass.
+- **OQ-21 — Does a VS Code integrated terminal inherit the launching tab's `TERM_SESSION_ID`?**
+  *(needs measurement — blocks nothing; Phase 13's gate check 5 records it)* VS Code's main
+  process and its helpers carry it (read 2026-12-05); the integrated terminal's `zsh` would not
+  show its environment to `ps`. The rule does not turn on the answer: that shell's session
+  leader is parented by `Code Helper`, so a `claude` there is refused either way.
+- **OQ-22 — Should a Claude started by something that stays in the pane's session be refused?**
+  *(design call — blocks nothing)* An MCP stdio server shares its Claude's POSIX session and
+  terminal (measured 2026-12-05), so a Claude it spawned without detaching would pass §2.21's
+  rule and write over its parent's file. Not observed, and not one of the reported cases.
+  Refusing it means recognising a Claude among `C`'s ancestors, and the native build's process
+  name is its version number (`2.1.337`), so there is no stable name to match. Left open until
+  something does it.
 
 ## 4. Implementation phases
 
@@ -4232,3 +4387,135 @@ Check 7's `CronCreate` ran (`c1ac592d`) and the row read `○ ready`. Check 8 re
 C as `claude`, `○ ready`. Check 10 is OQ-19 (c)'s answer, above. Check 11's panex card read
 `✻ claude · background`. Check 12: `--print-settings` was identical apart from the path; tests
 were **59 / 23 / 35** against 55 / 17 / 32; clippy and spec-lint were clean.
+
+### Phase 13 — a status only from the pane it names
+
+*Produces the observable: **yes**, by removing a falsehood from it. After this phase a tab
+reads `claude` and a status only when the session reporting it is running in that tab: not for
+a VS Code window opened from it, not for a headless Claude its own Claude ran, not for a
+`tmux` server or a background daemon started from it. **The risk is the opposite lie** — an
+ordinary `claude` losing its status — so the gate starts there.*
+
+- **Scope — the hook alone** (`src/bin/oko-hook.rs`). §2.21 is the design and its two tables
+  the referent.
+  - **`enum Place { Pane, Elsewhere, Unknown }`** and a pure function that decides it, with the
+    two lookups passed in so the tests can hand it §2.21's table: `session_of(pid) ->
+    Option<pid_t>` and `proc_of(pid) -> Option<(parent pid, name)>`. In order: `CLAUDE_PID`
+    unset, unparseable or `<= 1` → `Unknown`; `L = session_of(C)`, `None` → `Unknown`;
+    `P = proc_of(L)`'s parent, `None` → `Unknown`; `P <= 1` → `Elsewhere`; `proc_of(P)`'s name,
+    `None` → `Unknown`; name equal to `iTerm2` or beginning `iTermServer` → `Pane`; otherwise
+    `Elsewhere`.
+  - **The real lookups**: `libc::getsid`, and `libc::proc_pidinfo` with
+    `PROC_PIDT_SHORTBSDINFO` into a `libc::proc_bsdshortinfo` — `pbsi_ppid` and `pbsi_comm`.
+    **`pbsi_comm` is a 16-byte field that need not be NUL-terminated** (`iTermServer-3.7.9`
+    arrives as `iTermServer-3.7`): read to the first NUL or the end of the array, never past
+    it. A return that is not the struct's size is `None`. `Cargo.toml`'s `libc = "0.2"` admits
+    versions without that struct, so it is raised to `"0.2.189"`, the version already locked.
+    Both lookups are
+    `#[cfg(target_os = "macos")]`, with a fallback returning `None` elsewhere, so that the
+    crate still builds on Linux as `README.md` says it does.
+  - **`run` applies §2.21's outcome table.** `action` is unchanged and still decides what the
+    event *means*. An event it maps to nothing asks nothing. `Action::Delete` calls
+    `remove_if_owned` without asking. `Action::Write` asks: `Pane` writes; `Elsewhere` calls
+    `remove_if_owned` with this event's session id; `Unknown` does nothing. The choice is its
+    own function from (`Action`, `Place`) to write, remove-own or nothing, so it is tested
+    without a filesystem. `Elsewhere` and `Unknown` each leave one line in
+    `~/.oko/hook.log` under `OKO_HOOK_DEBUG`, naming `CLAUDE_PID` and, where known, `P`'s name
+    — which is what answers "why has my row no status". **Nothing is ever printed, and the exit
+    status stays 0**, on every one of these paths.
+  - **The prose this makes false**: the module documentation's "It runs *inside the pane*", and
+    the comment above `iterm_session_id()`'s use in `run` that names `tmux` as having no
+    identity.
+  - **Tests**: `a_pane_iterm_opened_is_the_pane` (`P` named `iTerm2`, and `iTermServer-3.7`);
+    `every_other_host_is_elsewhere`, over §2.21's other seven rows — `P` of pid 0, and the names
+    `Code Helper`, `2.1.337` (the Bash tool's row), `script`, `screen`, `tmux` and `2.1.337`
+    again (`--bg`'s);
+    `a_lookup_that_fails_is_unknown`, one case per step above, `CLAUDE_PID` absent included;
+    `only_a_write_asks_where_it_is`, the (`Action`, `Place`) function over all six pairs;
+    `the_lookups_read_a_live_process` (macOS only): `proc_of(own pid)` gives
+    `std::os::unix::process::parent_id()`, `proc_of(1)` answers although pid 1 is root's, and
+    `session_of(own pid)` is `Some`.
+  - **Not in scope**: `src/status.rs`, `src/follow.rs`, `src/ui.rs` and `src/iterm/` do not
+    change; neither does the status file's format, `SCHEMA`, or `settings_block` — no user
+    re-pastes anything, and panex-tui sees only fewer false rows. No handling for OQ-22. No
+    command that cleans old files.
+- **Exit gate.** **Against the installed build** (`cargo install --path .` first), since
+  `~/.claude/settings.json` names `~/.cargo/bin/oko-hook`. **Before that install**, save
+  `oko-hook --print-settings` to `settings-before.json`, for check 8. Checks 1–3 and 6–8 need
+  no hands but an iTerm2 pane; **checks 4 and 5 need a person at VS Code**, and are recorded as
+  not run, never as passed, without one. `$U` below stands for the made-up id
+  `00000000-0000-0000-0000-000000000013`, so nothing lands on a real tab; **type it out in
+  every script and command**, since an unset `U` gives the hook an empty id and every "absent"
+  passes for nothing. **No `oko` or `oko --follow` runs during checks 3, 6 and 7**: `$U` is in
+  no window, so `sweep_status` deletes its file at the next layout change.
+  - **A helper, the installed hook fed one event by hand**, saved as `ev.sh`:
+
+    ```sh
+    printf '{"session_id":"gate","hook_event_name":"SessionStart","source":"startup"}' |
+      CLAUDE_PID=$1 TERM_SESSION_ID=w0t0p0:00000000-0000-0000-0000-000000000013 \
+      ~/.cargo/bin/oko-hook
+    echo "rc=$?"
+    ```
+
+    In every use below it prints exactly `rc=0`, with `OKO_HOOK_DEBUG` unset and set alike.
+  1. **An ordinary `claude` is unchanged.** In a new iTerm2 tab, `claude`, then a prompt that
+     runs `sleep 5` with Bash: the row reads `claude`, `◐ working` while it runs with
+     `"tool":"Bash"` in the file, then `○ ready`; `/exit` removes the file. **A build whose
+     name test is wrong fails here and nowhere else in the unit tests**, which are handed the
+     names.
+  2. **A nested headless Claude leaves its parent alone.** In that same kind of session, ask
+     it to run `OKO_HOOK_DEBUG=1 claude -p 'say ok'` with Bash. A shell loop started beforehand samples the
+     pane's `claude_session_id` from its file every 0.1 s: **every sample is the parent's id,
+     and none finds the file absent**; the tool's output holds the nested reply, and
+     `~/.oko/hook.log` gains an `elsewhere` line — without those two, a `claude -p` that never
+     started passes. 0.5.0 fails this.
+  3. **The same hook, by hand, in five places.** Before each, remove `$U`'s file and `out`;
+     after (d) and (e), which are detached, wait 2 seconds before looking.
+     (a) `sh ev.sh $$` typed at a pane's shell → the file **exists**;
+     (b) the same line run by Claude's Bash tool → **absent**;
+     (c) `script -q /dev/null sh -c 'sh ev.sh $$'` → **absent**;
+     (d) `screen -dmS g sh -c 'sh ev.sh $$ > out'` → **absent**, `out` reading `rc=0`;
+     (e) `tmux -L g new-session -d "sh -c 'sh ev.sh \$\$ > out'"` → the same.
+     (a) is the control: without it a hook that never writes passes the other four.
+  4. **The reported case.** Quit VS Code entirely (⌘Q), or `code .` reuses the running one
+     and its old environment. Launch it with `code .` from a tab holding only a shell, and send
+     the extension a prompt. **No file appears for that tab**, and the dashboard row shows the
+     shell and a blank status. Then the repair, on the real thing: that session's id is the
+     name of the newest `.jsonl` in the project's directory under `~/.claude/projects/`; seed
+     the tab's status file with it as `claude_session_id` (the shape of any other file there)
+     and send a second prompt. **The file is gone within 2 seconds.**
+  5. **VS Code's integrated terminal.** In that VS Code's terminal, record
+     `echo $TERM_SESSION_ID` (OQ-21's answer), start `claude` and send a prompt: no file under
+     that id appears or changes.
+  6. **A real multiplexer and a background session.** With `TERM_SESSION_ID=w0t0p0:$U` set,
+     run `claude -p 'say ok'` inside a private `tmux -L g` server started for this, and
+     `claude --bg 'say ok'` in a trusted directory with no daemon already running
+     (`pgrep -f bg-pty-host` prints nothing, so the daemon takes this command's environment),
+     each with `OKO_HOOK_DEBUG=1`: `$U`'s file never appears, and
+     `~/.oko/hook.log` gains an `elsewhere` line naming `tmux` for the first and, for the
+     second, the Claude binary's own process name (`claude --version`'s number on the native
+     build). **The log line is the
+     assertion that the hook ran at all** — an absent file alone also passes for a hook that
+     never fired. `claude rm` the session afterwards.
+  7. **Repair removes only its own.** Seed `$U`'s file with `claude_session_id` `gate`; run
+     check 3(b): the file is gone. Seed it with `someone-else`; run it again: byte-for-byte
+     unchanged.
+  8. **Nothing else moved.** `oko-hook --print-settings` matches `settings-before.json`; `oko --follow`'s header still reads `schema: 1`; `git diff` for the phase
+     touches nothing under `src/` but `src/bin/oko-hook.rs`; `cargo test` is green,
+     `cargo clippy --all-targets -- -D warnings` clean, and
+     `/Users/ivapo/dev/main/spec-driven-dev/bin/spec-lint --strict .` passes. Per binary, from
+     counts measured at HEAD on 2026-12-05 — `oko` 59, `oko-hook` 23, `oko-probe` 35 — none
+     falls, and `oko-hook` lists the five tests named above.
+- **Close-out.** **Reconciliation.** `rules/claude-status.md` changes: "The file, and the
+  join" states §2.21's rule, its three outcomes and the repair; its `tmux` sentence is
+  corrected; the holes gain OQ-22 and the cases given up. **It is at its cap, 140/140, and the
+  cap rises** to what that needs, at most 160, and the commit says so. `rules/INDEX.md` is
+  regenerated. `rules/follow-stream.md` and `rules/dashboard-ui.md`: re-read, expected "none
+  needed" — a row is still a Claude row iff a file exists. `README.md`'s status-column setup
+  gains the Claude Code 2.1.214 minimum, which sessions report nothing (`tmux`, `screen`,
+  other nested terminals, VS Code, background sessions), and the `rm` for a file an earlier
+  build left behind. `CLAUDE.md`'s observable line and §1: **none needed** — both describe
+  what a tab's own Claude reports. OQ-21 is resolved from check 5 if it ran. Commit plan:
+  **on `main`**, as Phases 9–12 took — the spec and its review record first, then the hook and
+  its tests, then rules, README and the dates. **One push.** The release is its own `chore:`
+  commit afterwards.
