@@ -3,9 +3,11 @@
 //!     oko-hook                    read one hook event on stdin, write one status file
 //!     oko-hook --print-settings   print the registration block for ~/.claude/settings.json
 //!
-//! It runs *inside the pane*, which is the whole point: it is the one place where Claude
-//! Code's session id and iTerm2's `TERM_SESSION_ID` are both readable, and §2.4's join is
-//! made by writing them into the same file.
+//! It is the one place where Claude Code's session id and iTerm2's `TERM_SESSION_ID` are both
+//! readable, and §2.4's join is made by writing them into the same file. **The variable names a
+//! pane; it does not say the session is in it** — anything started from a pane inherits it,
+//! wherever it then runs. So a write is made only after [`place`] has found the session in a
+//! pane iTerm2 opened (§2.21).
 //!
 //! **It is silent on both streams and exits 0 on every path**, including its own failures.
 //! For `UserPromptSubmit` and `SessionStart`, Claude Code adds plain-text stdout to Claude's
@@ -74,8 +76,8 @@ fn run() -> Result<()> {
     let event: serde_json::Value =
         serde_json::from_str(&stdin).context("parsing the hook event as JSON")?;
 
-    // No iTerm2 identity to join on — Claude Code in Terminal.app, or under tmux. Write no
-    // file at all, rather than one nothing can ever match or sweep (OQ-4).
+    // No iTerm2 identity to join on — Claude Code in Terminal.app, say. Write no file at all,
+    // rather than one nothing can ever match or sweep (OQ-4).
     let Some(iterm_session_id) = iterm_session_id() else {
         return Ok(());
     };
@@ -84,8 +86,20 @@ fn run() -> Result<()> {
     let hook_event_name =
         string(&event, "hook_event_name").context("the hook event carries no hook_event_name")?;
 
-    match action(hook_event_name, &event) {
-        Some(Action::Write(status, tool, background)) => write(&Entry {
+    // An event we do not register for, or one whose matcher let through something we do not
+    // act on. Doing nothing is the correct answer, not an error — and nothing is looked up.
+    let Some(action) = action(hook_event_name, &event) else {
+        return Ok(());
+    };
+    // Only a write asks where the session is. A delete is of this session's own file or of
+    // nothing, which is safe from anywhere (§2.21).
+    let place = match action {
+        Action::Write(..) => this_place(),
+        Action::Delete => Place::Unknown,
+    };
+
+    match (effect(&action, place), action) {
+        (Effect::Write, Action::Write(status, tool, background)) => write(&Entry {
             iterm_session_id,
             claude_session_id,
             status,
@@ -93,10 +107,8 @@ fn run() -> Result<()> {
             tool,
             background,
         }),
-        Some(Action::Delete) => remove_if_owned(&iterm_session_id, &claude_session_id),
-        // An event we do not register for, or one whose matcher let through something we do
-        // not act on. Doing nothing is the correct answer, not an error.
-        None => Ok(()),
+        (Effect::RemoveOwn, _) => remove_if_owned(&iterm_session_id, &claude_session_id),
+        _ => Ok(()),
     }
 }
 
@@ -109,6 +121,139 @@ fn run() -> Result<()> {
 enum Action {
     Write(Status, Option<String>, u32),
     Delete,
+}
+
+/// Where the Claude Code session that fired this hook is running, relative to the pane its
+/// `TERM_SESSION_ID` names.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Place {
+    /// In a pane iTerm2 opened.
+    Pane,
+    /// Somewhere else that merely inherited the variable.
+    Elsewhere,
+    /// A lookup did not answer, which is no evidence either way.
+    Unknown,
+}
+
+/// What is done to the status file, once the event and the place are both known.
+#[derive(Debug, PartialEq, Eq)]
+enum Effect {
+    Write,
+    /// Delete the pane's file if this session owns it, and otherwise nothing.
+    RemoveOwn,
+    Nothing,
+}
+
+/// §2.21's outcome table. **The `RemoveOwn` on a write from elsewhere is the repair** for a
+/// file an earlier build wrote wrongly: the sweep only takes files whose pane has gone.
+fn effect(action: &Action, place: Place) -> Effect {
+    match (action, place) {
+        (Action::Delete, _) | (Action::Write(..), Place::Elsewhere) => Effect::RemoveOwn,
+        (Action::Write(..), Place::Pane) => Effect::Write,
+        (Action::Write(..), Place::Unknown) => Effect::Nothing,
+    }
+}
+
+/// **The session is in its pane iff the parent of its session leader is iTerm2** (§2.21).
+///
+/// `claude` is Claude Code's own pid. iTerm2 starts every pane as a new POSIX session whose
+/// leader it parents, and what runs in the pane stays in that session unless it leaves:
+/// `tmux`, `screen`, a nested terminal, an editor, a background daemon and a detached tool
+/// call each lead somewhere else.
+///
+/// The two lookups are passed in so the tests can hand this §2.21's table. `proc_of` answers
+/// a process's parent pid and name. The second value is the name of the leader's parent,
+/// where it was read, for the log.
+fn place(
+    claude: Option<i32>,
+    session_of: impl Fn(i32) -> Option<i32>,
+    proc_of: impl Fn(i32) -> Option<(i32, String)>,
+) -> (Place, Option<String>) {
+    let host = claude
+        .filter(|&pid| pid > 1)
+        .and_then(session_of)
+        .and_then(&proc_of)
+        .map(|(parent, _)| parent);
+    match host {
+        None => (Place::Unknown, None),
+        // `launchd`, or nothing above it: the leader is no pane of anybody's.
+        Some(pid) if pid <= 1 => (Place::Elsewhere, None),
+        Some(pid) => match proc_of(pid) {
+            None => (Place::Unknown, None),
+            // The server's name carries its version and is cut to 15 bytes, so a prefix.
+            Some((_, name)) if name == "iTerm2" || name.starts_with("iTermServer") => {
+                (Place::Pane, Some(name))
+            }
+            Some((_, name)) => (Place::Elsewhere, Some(name)),
+        },
+    }
+}
+
+/// [`place`] for the process that fired this hook, logging any answer but the ordinary one —
+/// which is what answers "why has my row no status".
+///
+/// `CLAUDE_PID` and not this process's parent: command hooks run in a session of their own,
+/// behind an `sh -c`, so the hook can answer nothing about itself. A Claude Code older than
+/// 2.1.214 does not set it, and gets no status.
+fn this_place() -> Place {
+    let raw = std::env::var("CLAUDE_PID").ok();
+    let claude = raw.as_deref().and_then(|s| s.parse().ok());
+    let (found, host) = place(claude, session_of, proc_of);
+    if found != Place::Pane {
+        let verdict = if found == Place::Elsewhere { "elsewhere" } else { "unknown" };
+        log_debug(&format!(
+            "{verdict}: CLAUDE_PID={} host={}",
+            raw.as_deref().unwrap_or("unset"),
+            host.as_deref().unwrap_or("?"),
+        ));
+    }
+    found
+}
+
+#[cfg(target_os = "macos")]
+fn session_of(pid: i32) -> Option<i32> {
+    // SAFETY: getsid takes a pid by value and touches no memory of ours.
+    let sid = unsafe { libc::getsid(pid) };
+    (sid >= 0).then_some(sid)
+}
+
+/// A process's parent pid and name.
+///
+/// **The short form, on purpose**: a pane's session leader is `login`, owned by root, where
+/// `PROC_PIDTBSDINFO` is refused and `PROC_PIDT_SHORTBSDINFO` answers.
+#[cfg(target_os = "macos")]
+fn proc_of(pid: i32) -> Option<(i32, String)> {
+    // SAFETY: the struct is plain integers and a byte array, for which all-zero is valid.
+    let mut info: libc::proc_bsdshortinfo = unsafe { std::mem::zeroed() };
+    let size = libc::c_int::try_from(std::mem::size_of_val(&info)).ok()?;
+    // SAFETY: the buffer is `info`, and `size` is its length.
+    let read = unsafe {
+        libc::proc_pidinfo(
+            pid,
+            libc::PROC_PIDT_SHORTBSDINFO,
+            0,
+            std::ptr::from_mut(&mut info).cast(),
+            size,
+        )
+    };
+    if read != size {
+        return None;
+    }
+    // A 16-byte field that need not be NUL-terminated, so never read it as a C string.
+    let name: Vec<u8> =
+        info.pbsi_comm.iter().map(|&c| c as u8).take_while(|&b| b != 0).collect();
+    Some((i32::try_from(info.pbsi_ppid).ok()?, String::from_utf8_lossy(&name).into_owned()))
+}
+
+// The crate builds off macOS without being able to work there; these keep that true.
+#[cfg(not(target_os = "macos"))]
+fn session_of(_pid: i32) -> Option<i32> {
+    None
+}
+
+#[cfg(not(target_os = "macos"))]
+fn proc_of(_pid: i32) -> Option<(i32, String)> {
+    None
 }
 
 /// §2.3's table, which is the referent for this function and the thing to change first.
@@ -407,6 +552,78 @@ mod tests {
             "session_crons": [{"id":"c1","cron":"30 14 18 10 *","prompt":"remind me","recurring":false}],
         });
         assert_eq!(written("Stop", e), Some((Status::Ready, None, 0)));
+    }
+
+    /// One host from §2.21's table: Claude is 100, its session leader 90, and `leader_parent`
+    /// is the leader's parent, named `host`.
+    fn hosted(leader_parent: i32, host: &str) -> Place {
+        let host = host.to_string();
+        place(
+            Some(100),
+            |_| Some(90),
+            move |pid| match pid {
+                90 => Some((leader_parent, "leader".to_string())),
+                p if p == leader_parent => Some((1, host.clone())),
+                _ => None,
+            },
+        )
+        .0
+    }
+
+    #[test]
+    fn a_pane_iterm_opened_is_the_pane() {
+        assert_eq!(hosted(50, "iTerm2"), Place::Pane);
+        // As the kernel hands it over: `iTermServer-3.7.9`, cut.
+        assert_eq!(hosted(50, "iTermServer-3.7"), Place::Pane);
+    }
+
+    #[test]
+    fn every_other_host_is_elsewhere() {
+        // The VS Code extension: the leader is `launchd`, whose parent is pid 0.
+        assert_eq!(hosted(0, "kernel_task"), Place::Elsewhere);
+        // VS Code's terminal, the Bash tool, `script`, `screen`, `tmux` and `--bg`. A native
+        // Claude Code build is named for its version.
+        for host in ["Code Helper", "2.1.337", "script", "screen", "tmux", "2.1.337"] {
+            assert_eq!(hosted(50, host), Place::Elsewhere, "{host}");
+        }
+    }
+
+    #[test]
+    fn a_lookup_that_fails_is_unknown() {
+        let leader = |pid| (pid == 90).then(|| (50, "login".to_string()));
+        let never = |_| -> Option<(i32, String)> { None };
+        // `CLAUDE_PID` unset or unparseable, and a pid that cannot be a Claude's.
+        for claude in [None, Some(1), Some(0), Some(-1)] {
+            assert_eq!(place(claude, |_| Some(90), leader).0, Place::Unknown, "{claude:?}");
+        }
+        // Then each lookup in turn: the session, the leader, the leader's parent.
+        assert_eq!(place(Some(100), |_| None, leader).0, Place::Unknown);
+        assert_eq!(place(Some(100), |_| Some(90), never).0, Place::Unknown);
+        assert_eq!(place(Some(100), |_| Some(90), leader).0, Place::Unknown);
+    }
+
+    #[test]
+    fn only_a_write_asks_where_it_is() {
+        let write = Action::Write(Status::Ready, None, 0);
+        assert_eq!(effect(&write, Place::Pane), Effect::Write);
+        assert_eq!(effect(&write, Place::Elsewhere), Effect::RemoveOwn);
+        assert_eq!(effect(&write, Place::Unknown), Effect::Nothing);
+        for place in [Place::Pane, Place::Elsewhere, Place::Unknown] {
+            assert_eq!(effect(&Action::Delete, place), Effect::RemoveOwn, "{place:?}");
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn the_lookups_read_a_live_process() {
+        let own = i32::try_from(std::process::id()).unwrap();
+        let parent = i32::try_from(std::os::unix::process::parent_id()).unwrap();
+        let (found, name) = proc_of(own).unwrap();
+        assert_eq!(found, parent);
+        assert!(name.starts_with("oko_hook"), "{name}");
+        // Root's, as a pane's `login` is.
+        assert!(proc_of(1).is_some());
+        assert!(session_of(own).is_some());
     }
 
     #[test]
