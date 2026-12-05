@@ -71,7 +71,7 @@ phases:
     by: null
   - name: "Phase 13 — a status only from the pane it names"
     reviewed: 2026-12-05
-    shipped: null
+    shipped: 2026-12-05
     cut: null
     by: null
 
@@ -2334,7 +2334,10 @@ can still overwrite its parent's status.
   captured separately**: the documented behaviour and the five live sessions' structure are what
   stand for them, and Phase 13's gate check 1 is where one is seen to pass.
 - **OQ-21 — Does a VS Code integrated terminal inherit the launching tab's `TERM_SESSION_ID`?**
-  *(needs measurement — blocks nothing; Phase 13's gate check 5 records it)* VS Code's main
+  **RESOLVED 2026-12-05, by gate check 5: yes.** `echo $TERM_SESSION_ID` in the integrated
+  terminal of a VS Code launched with `code .` printed the launching tab's own value, so 0.5.0
+  wrote a `claude` run there onto that tab. A `claude` there had `Code Helper` as its session
+  leader's parent, as the shell did. *(needs measurement — blocks nothing; Phase 13's gate check 5 records it)* VS Code's main
   process and its helpers carry it (read 2026-12-05); the integrated terminal's `zsh` would not
   show its environment to `ps`. The rule does not turn on the answer: that shell's session
   leader is parented by `Code Helper`, so a `claude` there is refused either way.
@@ -4538,4 +4541,16 @@ run differed from what is written above:
 Measured: check 1's file went `ready`, `working`, `working` with `Bash`, `working`, `ready`,
 and `/exit` removed it; check 2 took 23 samples, all the parent's id; `--bg` logged
 `host=2.1.337`; tests were **59 / 28 / 35** against 59 / 23 / 35.
+
+**NOTE 2026-12-05, later the same day. Checks 4 and 5 ran, with the author at VS Code, and
+passed: the gate passes on all eight, and the phase is shipped.**
+
+- **Check 4.** VS Code was quit and relaunched with `code .` from the tab holding only a shell.
+  The extension's prompt left that tab with no status file. Then a file was seeded for the tab,
+  owned by that session's id: **it was gone in the same second as the next prompt**.
+- **The repair of the originally reported file was not isolated.** A prompt was sent to the old
+  VS Code before it was quit, and the file was gone afterwards, but either that prompt or the
+  quit's `SessionEnd` could have removed it. The seeded file is what check 4's repair rests on.
+- **Check 5.** The integrated terminal showed the tab's id (OQ-21). A `claude` there was sent a
+  prompt and answered, and no status file appeared for the tab.
 
