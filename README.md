@@ -104,6 +104,7 @@ tab and no shell profile is touched; you register one command once:
 
 ```sh
 cargo install oko-iterm2        # if you have not already
+claude --version                # 2.1.214 or later
 oko-hook --print-settings       # prints the exact JSON block, with its absolute path
 ```
 
@@ -126,6 +127,22 @@ cases nothing reports at all.
 The hook writes one small file per pane under `~/.oko/status/`, prints nothing, and exits 0
 whatever happens — it cannot make itself visible in your session. Set `OKO_HOOK_DEBUG=1` to
 send its errors to `~/.oko/hook.log`.
+
+**A tab gets a status only for a `claude` running in the tab itself.** Everything started
+from a tab inherits its `TERM_SESSION_ID`, so the hook also checks where the session really
+is. These show no status:
+
+- Claude Code in VS Code, in the extension or the integrated terminal;
+- `claude` under `tmux`, `screen`, `script` or any other program that runs its own terminal
+  inside a tab;
+- background sessions (`claude --bg`), attached or not;
+- a headless `claude` that another Claude ran;
+- any Claude Code older than 2.1.214.
+
+With `OKO_HOOK_DEBUG=1`, `~/.oko/hook.log` says why a session was refused. If you are
+upgrading from 0.5.0 or earlier, a tab may still carry a status that one of these wrote. It
+goes at that session's next event; for one that is idle, delete the file:
+`rm ~/.oko/status/<session-uuid>.json`.
 
 ## Running it
 

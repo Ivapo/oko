@@ -7,8 +7,9 @@ sources:
 covers: >
   how a Claude Code tab reports what it is doing — the hook binary and the events it
   answers to, the status file's path and format, the identity join to a row, the two clocks
-  a value ages on, what deletes a file, and the holes that remain
-max_lines: 140
+  a value ages on, which sessions are written at all, what deletes a file, and the holes that
+  remain
+max_lines: 160
 generated: 2026-08-16
 ---
 
@@ -74,16 +75,34 @@ moves the directory's mtime.
 file Phase 3 wrote still reads: `src/status.rs:Entry::from_json` takes them through optional
 accessors, not the required-field closure the other four use.
 
-The join key is the UUID after the colon in `TERM_SESSION_ID`, then `ITERM_SESSION_ID` —
-the same two names in the same order as `src/iterm/watch.rs:resolve_own_session`. **A pane
-exporting neither writes no file at all**: Terminal.app or tmux has no iTerm2 identity, and
-a file nothing can match is a file nothing can sweep. The Claude session id is not the join
-— it tells one pane's successive sessions apart, which is what makes
-`src/status.rs:remove_if_owned` safe on `/clear`, where `SessionEnd` and the successor's
-`SessionStart` fire in an order nothing documents.
+The join key is the UUID after the colon in `TERM_SESSION_ID`, then `ITERM_SESSION_ID` — the
+same two names in the same order as `src/iterm/watch.rs:resolve_own_session`. **With neither
+set, no file is written at all**: Terminal.app has no iTerm2 identity, and a file nothing
+can match is a file nothing can sweep. The Claude session id is not the join — it tells one
+pane's successive sessions apart, which is what makes `src/status.rs:remove_if_owned` safe
+on `/clear`, where `SessionEnd` and the successor's `SessionStart` fire in an order nothing
+documents.
 
-**A session is a Claude tab iff this directory holds a file for it** — an exact UUID match
-against `src/iterm/watch.rs:Row.session_id`, never a process name.
+**A session is a Claude tab iff this directory holds a file for it** (exact UUID match on
+`src/iterm/watch.rs:Row.session_id`), never by a process name.
+
+## Which sessions are written
+
+**The variable names a pane, not where the session is**: editors, multiplexers, daemons and
+headless children inherit it. A write needs **the parent of Claude's session leader to be
+iTerm2** (`src/bin/oko-hook.rs:place`): `CLAUDE_PID` → `getsid` → that leader's parent,
+named `iTerm2` or `iTermServer…` (rename those and every status goes).
+
+| Answer (`src/bin/oko-hook.rs:effect`) | An event that writes | `SessionEnd` |
+|---|---|---|
+| in the pane | writes | deletes if owned |
+| elsewhere | **deletes the file if this session owns it** | deletes if owned |
+| unknown — no `CLAUDE_PID`, or a lookup failed | nothing | deletes if owned |
+
+The delete from elsewhere repairs an earlier build's wrong file. **No status, on purpose**:
+VS Code (extension and terminal), a nested `claude -p`, `tmux`, `screen`, `script`, any
+other nested terminal even inside its own pane, `--bg` attached or not, and Claude Code
+before 2.1.214. `OKO_HOOK_DEBUG` logs each refusal.
 
 ## What removes a status, and what ages one out
 
@@ -151,3 +170,5 @@ background subagent's tool calls write `working` while it works. Crons do not co
   open, which would let a `PostToolUse` overwrite a live `waiting`.
 - **A background task stopped from `/tasks` fires nothing**, so the row says `background`
   until the human's next prompt, whose `Stop` lists only what still runs.
+- **A Claude that stays in the pane's session passes** (OQ-22), so one spawned by an MCP
+  server, or a pre-2.1.214 one under a newer one, could write over its parent's file.

@@ -4519,3 +4519,23 @@ ordinary `claude` losing its status — so the gate starts there.*
   **on `main`**, as Phases 9–12 took — the spec and its review record first, then the hook and
   its tests, then rules, README and the dates. **One push.** The release is its own `chore:`
   commit afterwards.
+
+**NOTE 2026-12-05 (from running this gate). Checks 1, 2, 3, 6, 7 and 8 passed; checks 4 and 5
+were not run**, needing a person at VS Code, so the phase has no `shipped` date yet. How the
+run differed from what is written above:
+
+- **An `oko --follow` belonging to the author's `panex` stayed running** through checks 3, 6
+  and 7 rather than being stopped. The one tab the gate opened was open before they began, and
+  each "absent" in 6 is backed by its `elsewhere` log line. Check 3's are backed by its control
+  and, with `OKO_HOOK_DEBUG` set, by the log lines for (b)–(e).
+- **Check 6's `tmux` command must leave Claude a descriptor on the pane's terminal.** The first
+  attempt redirected all three: `tmux` saw the pane's terminal close, ended the pane and its
+  server, and left `claude` a child of `launchd` with no terminal. The hook refused it,
+  rightly, logging no host name. Redirecting stdout alone logged `host=tmux`.
+- **Check 1 ran with `claude --model haiku --allowedTools 'Bash(sleep 5)'`**, and read the row
+  from a second `oko --follow` rather than from the dashboard's cell.
+
+Measured: check 1's file went `ready`, `working`, `working` with `Bash`, `working`, `ready`,
+and `/exit` removed it; check 2 took 23 samples, all the parent's id; `--bg` logged
+`host=2.1.337`; tests were **59 / 28 / 35** against 59 / 23 / 35.
+
