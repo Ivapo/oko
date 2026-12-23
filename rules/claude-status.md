@@ -9,7 +9,7 @@ covers: >
   answers to, the status file's path and format, the identity join to a row, the two clocks
   a value ages on, which sessions are written at all, what deletes a file, and the holes that
   remain
-max_lines: 160
+max_lines: 180
 generated: 2026-08-16
 ---
 
@@ -91,18 +91,34 @@ documents.
 **The variable names a pane, not where the session is**: editors, multiplexers, daemons and
 headless children inherit it. A write needs **the parent of Claude's session leader to be
 iTerm2** (`src/bin/oko-hook.rs:place`): `CLAUDE_PID` → `getsid` → that leader's parent,
-named `iTerm2` or `iTermServer…` (rename those and every status goes).
+named `iTerm2` or `iTermServer…` (rename those and every status goes). One session is written
+from elsewhere: a tab's own conversation after `←`, below.
 
 | Answer (`src/bin/oko-hook.rs:effect`) | An event that writes | `SessionEnd` |
 |---|---|---|
 | in the pane | writes | deletes if owned |
-| elsewhere | **deletes the file if this session owns it** | deletes if owned |
+| elsewhere | **deletes the file if this session owns it**, then the moved tab | the same |
 | unknown — no `CLAUDE_PID`, or a lookup failed | nothing | deletes if owned |
 
 The delete from elsewhere repairs an earlier build's wrong file. **No status, on purpose**:
 VS Code (extension and terminal), a nested `claude -p`, `tmux`, `screen`, `script`, any
-other nested terminal even inside its own pane, `--bg` attached or not, and Claude Code
-before 2.1.214. `OKO_HOOK_DEBUG` logs each refusal.
+other nested terminal even inside its own pane, a background session that is no tab's own
+conversation (`--bg`, `/bg`, `claude attach`), and Claude Code before 2.1.214. `OKO_HOOK_DEBUG` logs each refusal.
+
+### A tab whose conversation moved to the background
+
+`←` moves a tab's conversation to a daemon process with a new session id. The tab's `claude`
+stays and fires nothing until it exits. `src/bin/oko-hook.rs:write_moved_tabs` follows the link
+in Claude Code's `<config>/sessions/<pid>.json` files: the background process's `jobId` equals
+the tab's `parkedJobId`. The tab's process must itself be in a pane, and its status file is the
+one its `sessionId` owns (`src/status.rs:pane_owned_by`, newest `at` of several). **The write
+keeps that owner**, so the tab's own exit still deletes the file. **`TERM_SESSION_ID` is not
+used**: a background process carries the id of the tab that started the *daemon*.
+
+`SessionEnd` writes `ready` there rather than deleting: the tab's `claude` is still open, and the
+file is the only record of its pane. Claude Code may delete the process's file before that hook
+runs, so `src/bin/oko-hook.rs:job_of` falls back to `CLAUDE_JOB_DIR`, unless another process
+holds the job, which is how a nested `claude -p` ending is told apart.
 
 ## What removes a status, and what ages one out
 
@@ -172,3 +188,6 @@ background subagent's tool calls write `working` while it works. Crons do not co
   until the human's next prompt, whose `Stop` lists only what still runs.
 - **A Claude that stays in the pane's session passes** (OQ-22), so one spawned by an MCP
   server, or a pre-2.1.214 one under a newer one, could write over its parent's file.
+- **`sessions/` is undocumented**, measured on 2.1.357. If `parkedJobId` goes, a moved tab keeps
+  its last status, usually a false `ready`; look there first.
+- **A tab displaying some other background session** reports its own conversation (OQ-24).

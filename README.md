@@ -135,9 +135,12 @@ is. These show no status:
 - Claude Code in VS Code, in the extension or the integrated terminal;
 - `claude` under `tmux`, `screen`, `script` or any other program that runs its own terminal
   inside a tab;
-- background sessions (`claude --bg`), attached or not;
+- background sessions (`claude --bg`, `/bg`), attached or not, except the one below;
 - a headless `claude` that another Claude ran;
 - any Claude Code older than 2.1.214.
+
+Pressing `←` in a tab moves its conversation to the background, and that tab goes on showing
+what the conversation is doing until you exit the `claude` in it.
 
 With `OKO_HOOK_DEBUG=1`, `~/.oko/hook.log` says why a session was refused. If you are
 upgrading from 0.5.0 or earlier, a tab may still carry a status that one of these wrote. It
