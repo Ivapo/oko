@@ -6,7 +6,7 @@ note: >
   mdview tab and Claude Code status for every tab in the window, with Enter to jump to the
   selected one.
 status: accepted
-last_updated: 2026-12-05
+last_updated: 2026-12-23
 
 phases:
   - name: "Phase 1 — transport spike: reach the iTerm2 API from Rust"
@@ -72,6 +72,11 @@ phases:
   - name: "Phase 13 — a status only from the pane it names"
     reviewed: 2026-12-05
     shipped: 2026-12-05
+    cut: null
+    by: null
+  - name: "Phase 14 — a tab whose conversation moved to the background"
+    reviewed: 2026-12-23
+    shipped: null
     cut: null
     by: null
 
@@ -1598,6 +1603,10 @@ the wrong row.
 - **So does `claude` under anything else that allocates its own pseudo-terminal inside a
   pane** — `script`, `asciinema`, a shell wrapper that proxies the terminal.
 - **A background session shows none**, attached or not: it runs under the daemon.
+  **CORRECTED 2026-12-23 (Phase 14).** It showed worse than none. `←` in a tab moves that
+  tab's conversation to the background and fires no `SessionEnd`, so the tab kept the last
+  status it had, usually `ready`, while the conversation worked on. §2.22 gives such a tab the
+  background session's status; every other background session still shows none.
 - **The rule leans on iTerm2's process names.** A release that renamed `iTermServer` would take
   every status away at once — loud, and fixed in one literal.
 
@@ -1611,6 +1620,80 @@ script of the user's own driving the Agent SDK. The second is arguably in the pa
 can still overwrite its parent's status.
 
 **A human's `claude -p` in a pane is still reported**: it is running there.
+
+### 2.22 A tab whose conversation moved to the background (decision, recorded — added by Phase 14)
+
+Observed 2026-12-23 on oko 0.6.0: a tab read `ready >10m` while its conversation ran tools.
+Pressing `←` in a Claude Code tab opens agent view and **moves the tab's conversation to the
+background**: it continues, under a new session id, in a process of the background daemon. The
+tab's own `claude` stays in the pane to display it. §2.21 refuses the new process, rightly by
+its rule, and nothing removes what the old one last wrote.
+
+**Measured 2026-12-23** (OQ-23), Claude Code 2.1.357, with a capture hook and throwaway
+sessions in a private `tmux`. Claude Code keeps one file per live process,
+`<config>/sessions/<pid>.json`. Three of its fields matter: `sessionId`; `jobId`, on a
+background process; and `parkedJobId`, on a tab's `claude` whose conversation was moved.
+
+| what the human does | the tab's `claude` | the link | hooks |
+|---|---|---|---|
+| `←` | stays; a tool in flight was dropped and issued again by the new process | `parkedJobId` = the job | **nothing from the old session**; `SessionStart` (`fork`) from the new |
+| works on in it, returns to the list, `Esc` back | stays | unchanged | all from the background process |
+| opens a *different* session from the list | stays | **unchanged** | — |
+| `/clear` in it | stays | unchanged: `sessionId` changes, `jobId` does not | `SessionEnd` (`clear`), `SessionStart` (`clear`), new id |
+| `claude stop <job>` | stays, at the list | unchanged | `SessionEnd` (`other`) from the background process, **whose own file may already be gone**: it was in one of two runs |
+| exits the tab's `claude` | gone, and its file with it | gone | `SessionEnd`, **the tab's original session id** |
+| `/bg` at the prompt | exits to the shell | none | `SessionEnd`, as any exit |
+| `claude attach <job>` from a shell | none; the process is a viewer | none | — |
+
+So `parkedJobId` says **this tab's own conversation is now job X**. It does not say what the
+tab is displaying.
+
+**A background session's `TERM_SESSION_ID` is not its tab's.** Every background process
+measured, whichever made-up tab it was started from, carried the id of the tab whose `claude`
+had started the *daemon*. Relaxing §2.21 for background sessions would put them all on one row.
+
+**The rule: a background session's status is written to the tab whose conversation it is.**
+When §2.21 answers *elsewhere* to an event that maps to an action, let `J` be the `jobId` in the
+file of `CLAUDE_PID`. **On `SessionEnd` with that file gone**, `J` is instead the last component
+of `CLAUDE_JOB_DIR`, unless some other session file has that `jobId`. For each other session file with `parkedJobId` = `J`, whose `pid` §2.21
+places **in a pane**, the tab's status file is **the one owned by that file's `sessionId`**: the
+tab's `claude` wrote it, from its pane, before the move. The event is written there,
+**keeping that owner**.
+
+- **The "unless" is for a nested `claude -p`.** It inherits its parent's `CLAUDE_JOB_DIR`
+  (measured), and its own file is gone at its `SessionEnd` too, so it would announce its
+  working parent as `ready`. The parent's file still holds the job, and that is the difference.
+  At any other event the nested session's file exists and has no `jobId`, so it finds nothing.
+- **Finding the pane by ownership** needs no environment variable of another process, and
+  inherits §2.21's proof: only a session in its pane could have written that file. Two files with
+  one owner, which a killed `claude` resumed in another pane can leave, are settled by the newest
+  `at`.
+- **Keeping the owner** is what makes the tab's own exit still delete the file.
+- **`SessionEnd` writes `ready` instead of deleting.** The tab's `claude` is still there and
+  takes an Enter to resume. Deleting would also lose the only record of which pane it is, so a
+  resumed session could never report again. On `/clear` both events write `ready`, so their
+  undocumented order does not matter.
+- **`SessionStart` (`fork`) still writes nothing** (§2.3). A conversation moved while idle
+  keeps its `ready`, which is true; one moved mid-turn writes at its next event.
+
+**It fails to 0.6.0's behaviour.** `sessions/` is undocumented. If the directory, a file or a
+field is missing or unreadable, no link is found and nothing more is done, so a Claude Code that
+renames `parkedJobId` brings back the stale `ready`. Clearing it instead would need to know that
+the tab was moved, which is the same missing fact.
+
+**Why not the alternatives.**
+
+- **Only clear the old status.** It needs the same link, and gives a blank row for a session
+  that is working or blocked on the human, which is what the dashboard is for.
+- **Let the dashboard follow the link.** Every reader would need Claude Code's private files,
+  and `src/iterm/watch.rs` re-reads on the status directory's mtime, which a write there moves.
+- **Read the tab process's environment for its `TERM_SESSION_ID`.** Works without a status
+  file, at the price of parsing `KERN_PROCARGS2`. Ownership answers from what is there.
+- **Report what the tab displays**, a different session opened from the list or a
+  `claude attach`. Nothing measured names it (OQ-24).
+
+**Cost.** Only a session *elsewhere* pays: one small read, and for a background session a scan
+of `sessions/` and `~/.oko/status`, each one file per live Claude.
 
 ## 3. Open questions
 
@@ -2348,6 +2431,17 @@ can still overwrite its parent's status.
   Refusing it means recognising a Claude among `C`'s ancestors, and the native build's process
   name is its version number (`2.1.337`), so there is no stable name to match. Left open until
   something does it.
+
+- **OQ-23 — What links a tab to the background session its conversation became?**
+  **RESOLVED 2026-12-23, before Phase 14 was written: `parkedJobId` in the tab's session file,
+  equal to `jobId` in the background process's.** §2.22's table is the result; the process's own
+  file at `SessionEnd`, and what a nested `claude -p` inherits, were measured in the review round. Undocumented, so
+  it is re-measured whenever a moved tab stops updating.
+- **OQ-24 — Should a tab displaying some *other* background session show that one's status?**
+  *(needs an external fact — blocks nothing)* Opening a different session from agent view, or
+  `claude attach` from a shell, leaves no link in the session files. The first tab reports its
+  own conversation, the second no status. Left open until Claude Code records it or someone
+  wants it.
 
 ## 4. Implementation phases
 
@@ -4554,3 +4648,119 @@ passed: the gate passes on all eight, and the phase is shipped.**
 - **Check 5.** The integrated terminal showed the tab's id (OQ-21). A `claude` there was sent a
   prompt and answered, and no status file appeared for the tab.
 
+### Phase 14 — a tab whose conversation moved to the background
+
+*Produces the observable: **yes**. A tab left with `←` reads what its conversation is doing,
+where 0.6.0 leaves its last status, usually a false `ready`. **The risk is §2.21's lie coming
+back**, a background session on a tab that is not its own, so half the gate is refusals.*
+
+- **Scope — the hook, and one lookup in `src/status.rs`.** §2.22 is the design.
+  - **In `src/status.rs`, a new `pane_owned_by(dir, claude_session_id) -> Option<String>`**: the
+    `iterm_session_id` of the entry in `dir` with that owner, the newest `at` where there are
+    several, reading only `.json` files as `Store::refresh` does. A missing
+    directory is `None`; an unreadable file is skipped.
+  - **In `src/bin/oko-hook.rs`, `struct Peer { pid: i32, session_id: String, job_id:
+    Option<String>, parked_job_id: Option<String> }`** and its parser from `pid`, `sessionId`,
+    `jobId` and `parkedJobId`. No `pid` or no `sessionId` is not a peer.
+  - **`job_of(me: i32, ending: bool, job_dir: Option<&str>, peers: &[Peer]) -> Option<String>`**,
+    pure: `me`'s `job_id` where `me` is among the peers, `None` if it has none. Where `me` is
+    absent: `None` unless `ending`, and then the last component of `job_dir`, or `None` if any
+    peer's `job_id` equals it. `ending` is `Action::Delete`; `job_dir` is `CLAUDE_JOB_DIR`.
+  - **`moved_tabs(me: i32, job: &str, peers: &[Peer]) -> Vec<&Peer>`**, pure: the peers other
+    than `me` whose `parked_job_id` is `job`.
+  - **The directory** is `$CLAUDE_CONFIG_DIR/sessions` where that is set and not empty, else
+    `$HOME/.claude/sessions`. `<CLAUDE_PID>.json` is read first, and the rest only if it has a
+    `jobId`, or if it is missing, the action is `Delete` and `CLAUDE_JOB_DIR` is set.
+  - **`moved(action) -> (Status, Option<String>, u32)`**, pure: `Write` as it is, `Delete` as
+    `(Ready, None, 0)`.
+  - **`run`** does §2.21's effect first, unchanged. Then, if the place is `Elsewhere`, for each
+    of `moved_tabs` whose own `place` is `Pane` and whose `session_id` has a pane, it writes
+    `moved(action)` there with `claude_session_id` = that peer's `session_id`. **`Delete` must
+    now ask where it is too**, for this step alone: its §2.21 effect stays `RemoveOwn` whatever
+    the answer. An event `action` maps to nothing still looks nothing up. **The early return when
+    the hook has no `TERM_SESSION_ID` becomes a skip of §2.21's effect alone**: a daemon started
+    without the variable has moved tabs like any other. A failure for one tab is logged under
+    `OKO_HOOK_DEBUG` and does not stop the next. Nothing is printed; the exit status stays 0.
+  - **The prose this makes false**: the module documentation's "a write is made only after
+    `place` has found the session in a pane", `run`'s comments "Only a write asks where the
+    session is" and the one on having no iTerm2 identity. The test
+    `only_a_write_asks_where_it_is` still holds of `effect` and is renamed
+    `the_place_changes_only_a_write`.
+  - **Tests**: in `oko-hook`, `a_moved_tab_is_found_by_its_job` (matched after the background
+    `session_id` changed; `me` never matched; two tabs both found);
+    `no_job_moves_no_tab` (`me` absent and not ending, `me` without `job_id` though `job_dir` is
+    set, a peer with neither field);
+    `an_ending_session_is_known_by_its_job_dir` (`me` absent: found; a peer still holding the
+    job: `None`; no `job_dir`: `None`);
+    `a_session_file_parses_or_is_no_peer`; `an_ended_conversation_leaves_its_tab_ready`
+    (`moved` on both actions, tool and count kept on `Write`). In `src/status.rs`,
+    `a_pane_is_found_by_its_owner` (found, not found, no directory, a corrupt file beside it, the
+    newer of two).
+  - **Not in scope**: the status file's format, `SCHEMA`, `settings_block`, `src/iterm/`,
+    `src/follow.rs`, `src/ui.rs`. Nobody re-pastes settings, and panex-tui needs no change.
+    Nothing for OQ-22 or OQ-24.
+- **Exit gate.** Checks 1–4 use the built `target/debug/oko-hook`, **with `HOME` set to a fresh
+  directory `G`**, so neither the real status files nor Claude Code's are read or written, and
+  `CLAUDE_CONFIG_DIR` unset. They run from the Bash tool of a Claude in an iTerm2 pane, where
+  `$CLAUDE_PID` is a process *in a pane* and the tool's own shell `$$` is one *elsewhere*
+  (§2.21's table). The fixture, rebuilt before each check: `G/.claude/sessions/$$.json` with
+  `pid` `$$`, `sessionId` `bg-1`, `jobId` `job-1`; `G/.claude/sessions/$CLAUDE_PID.json` with
+  `pid` `$CLAUDE_PID`, `sessionId` `tab-1`, `parkedJobId` `job-1`;
+  `G/.oko/status/PANE-1.json`, a `ready` owned by `tab-1`.
+  Events are fed on stdin with `CLAUDE_PID=$$`, `TERM_SESSION_ID=w0t0p0:PANE-2` and `session_id`
+  `bg-1`, and `CLAUDE_JOB_DIR` unset but where a check sets it. Every run exits 0 and prints
+  nothing, and `PANE-2.json` never exists.
+  1. **Written to the right tab.** `PreToolUse` with `tool_name` `Bash`: `PANE-1.json` reads
+     `working`, `"tool":"Bash"`, owner `tab-1`. `Notification` `permission_prompt`: `waiting`.
+     `Stop` with one running background task: `ready`, `"background":1`. The installed 0.6.0
+     hook, given the first of these, leaves the file unchanged. The first again with
+     `TERM_SESSION_ID` and `ITERM_SESSION_ID` unset: the same result as with them.
+  2. **Refused, `PANE-1.json` byte-for-byte unchanged** by `PreToolUse`, with one change to the
+     fixture each: (a) the tab's `parkedJobId` is `job-2`; (b) it is absent; (c) `$$.json` has no
+     `jobId`; (d) the tab's file names a `pid` that is *elsewhere*, a `sleep` started by the same
+     tool call; (e) it names a `pid` that has exited; (f) `PANE-1.json` is owned by `other`;
+     (g) `G/.claude/sessions` does not exist.
+  3. **Endings.** `SessionEnd` from `bg-1` over a `working` leaves `PANE-1.json` as `ready`,
+     owner `tab-1`. **The same with `$$.json` removed and `CLAUDE_JOB_DIR=G/.claude/jobs/job-1`**:
+     the same result. That again, with a third session file, `pid` 1,
+     `sessionId` `bg-0`, `jobId` `job-1`: byte-for-byte unchanged, which is the nested
+     `claude -p`. `SessionEnd` with `session_id` `tab-1`, `CLAUDE_PID` the pane's and
+     `TERM_SESSION_ID=w0t0p0:PANE-1` removes it.
+  4. **`/clear`, both ways round.** `SessionEnd` `clear` from `bg-1` and `SessionStart` `clear`
+     from `bg-2`, in each order: `ready`, owner `tab-1`.
+  5. **The real thing, against the installed build** (`cargo install --path .`). In a tab whose
+     conversation was moved with `←`, while it works: `oko --follow` reports that tab `working`,
+     and `ready` or `background` after its turn ends. Its status file's owner is the tab's
+     original session id throughout. **An already moved tab will do**, and is the reported case.
+     Every other Claude tab's row still agrees with what that tab shows. **Then an ending, which
+     needs a person at a throwaway tab**: `claude`, a prompt that runs `sleep 60`, `←`, and
+     `claude stop <job>` while it sleeps. The row reads `ready` within 2 seconds, **three times
+     out of three**, since the file is gone at only some endings, and check 3 is what covers both; exiting that `claude` then
+     removes the status file. Recorded as not run, never as passed, without one.
+  6. **Nothing else moved.** `oko-hook --print-settings` is the same before and after; `git diff`
+     for the phase touches nothing under `src/` but the two files named; `cargo test` is green,
+     from 59 / 28 / 35 (`oko` / `oko-hook` / `oko-probe`) at HEAD on 2026-12-23 to 60 / 34 / 36,
+     `src/status.rs`'s test counting in all three; `cargo clippy --all-targets -- -D warnings`
+     and `spec-lint --strict .` are clean.
+- **Close-out.** `rules/claude-status.md`: "Which sessions are written" gains the moved tab, the
+  *elsewhere* row and "no status, on purpose" are corrected, and the holes gain OQ-24 and the
+  reliance on an undocumented field. It is at its cap, 160/160, which rises to at most 180, and
+  the commit says so. `rules/INDEX.md` is regenerated. `rules/follow-stream.md` and
+  `rules/dashboard-ui.md`: none needed, since a row is still a Claude row iff a file exists.
+  `README.md`'s list of sessions that report nothing is corrected for background sessions. §1 and
+  `CLAUDE.md`'s observable: none needed. Commit plan, on `main`: the spec and its review; the
+  hook and its tests; the rule, README and dates. One push. The release is its own `chore:`
+  commit afterwards.
+
+**NOTE 2026-12-23 (from running this gate). Checks 1–4 and 6 passed. Check 5 ran against a
+stand-in and not in an iTerm2 tab**, so the phase has no `shipped` date yet.
+
+- **Checks 1–4** ran on the debug build and again on the installed one. Tests are 60 / 34 / 36.
+- **Check 5's stand-in**: real `claude` 2.1.357 sessions and the installed hook, under a small
+  pseudo-terminal program named `iTermServer-t`, which §2.21's rule takes for a pane, each with a
+  made-up pane id. The status file was read, not `oko --follow`. In seven runs of seven: `←` kept
+  the owner; a tool run in the moved conversation read `working` with `Bash`; `claude stop` while
+  it ran gave `ready`. In the two runs that watched for the tab's `claude` to quit, its exit
+  removed the file. Leaving agent view took a second pair of `ctrl+c`.
+- **Not run**: a moved conversation in a real tab, seen through `oko --follow`. The tab first
+  reported had been given a new session before the build was installed.
