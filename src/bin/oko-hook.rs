@@ -6,8 +6,10 @@
 //! It is the one place where Claude Code's session id and iTerm2's `TERM_SESSION_ID` are both
 //! readable, and §2.4's join is made by writing them into the same file. **The variable names a
 //! pane; it does not say the session is in it** — anything started from a pane inherits it,
-//! wherever it then runs. So a write is made only after [`place`] has found the session in a
-//! pane iTerm2 opened (§2.21).
+//! wherever it then runs. So a session writes to the pane it names only after [`place`] has found
+//! it in a pane iTerm2 opened (§2.21). The one session that writes from elsewhere is a tab's own
+//! conversation after `←` moved it to the background, and it writes to that tab, found through
+//! Claude Code's session files and never through the variable (§2.22).
 //!
 //! **It is silent on both streams and exits 0 on every path**, including its own failures.
 //! For `UserPromptSubmit` and `SessionStart`, Claude Code adds plain-text stdout to Claude's
@@ -19,7 +21,9 @@
 //! A binary rather than a shell script because parsing this JSON in shell needs `jq`, which
 //! is present here and guaranteed nowhere.
 
+use std::fs;
 use std::io::{Read, Write};
+use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail};
 use time::OffsetDateTime;
@@ -29,7 +33,7 @@ use time::OffsetDateTime;
 #[path = "../status.rs"]
 mod status;
 
-use status::{Entry, Status, remove_if_owned, write};
+use status::{Entry, Status, pane_owned_by, remove_if_owned, status_dir, write};
 
 /// The two things it does. Claude Code runs this binary; a human runs it once, to get the
 /// block to paste — so those are the only two lines that belong here.
@@ -76,13 +80,8 @@ fn run() -> Result<()> {
     let event: serde_json::Value =
         serde_json::from_str(&stdin).context("parsing the hook event as JSON")?;
 
-    // No iTerm2 identity to join on — Claude Code in Terminal.app, say. Write no file at all,
-    // rather than one nothing can ever match or sweep (OQ-4).
-    let Some(iterm_session_id) = iterm_session_id() else {
-        return Ok(());
-    };
     let claude_session_id =
-        string(&event, "session_id").context("the hook event carries no session_id")?.to_string();
+        string(&event, "session_id").context("the hook event carries no session_id")?;
     let hook_event_name =
         string(&event, "hook_event_name").context("the hook event carries no hook_event_name")?;
 
@@ -91,24 +90,39 @@ fn run() -> Result<()> {
     let Some(action) = action(hook_event_name, &event) else {
         return Ok(());
     };
-    // Only a write asks where the session is. A delete is of this session's own file or of
-    // nothing, which is safe from anywhere (§2.21).
-    let place = match action {
-        Action::Write(..) => this_place(),
-        Action::Delete => Place::Unknown,
-    };
+    // A delete is of this session's own file or of nothing, which is safe from anywhere
+    // (§2.21), so the place never changes what it does here. It asks for §2.22's sake.
+    let place = this_place();
 
-    match (effect(&action, place), action) {
-        (Effect::Write, Action::Write(status, tool, background)) => write(&Entry {
-            iterm_session_id,
-            claude_session_id,
-            status,
-            at: OffsetDateTime::now_utc(),
-            tool,
-            background,
-        }),
-        (Effect::RemoveOwn, _) => remove_if_owned(&iterm_session_id, &claude_session_id),
-        _ => Ok(()),
+    // With no iTerm2 identity — Claude Code in Terminal.app, say — there is no pane of its own
+    // to write to, and a file nothing can match is one nothing can sweep (OQ-4). A moved tab is
+    // not found by this variable, so its lookup below goes ahead either way.
+    let own = match iterm_session_id() {
+        None => Ok(()),
+        Some(pane) => match effect(&action, place) {
+            Effect::Write => write(&entry(pane, claude_session_id, moved(&action))),
+            Effect::RemoveOwn => remove_if_owned(&pane, claude_session_id),
+            Effect::Nothing => Ok(()),
+        },
+    };
+    if place == Place::Elsewhere {
+        write_moved_tabs(&action);
+    }
+    own
+}
+
+fn entry(
+    iterm_session_id: String,
+    claude_session_id: &str,
+    (status, tool, background): (Status, Option<String>, u32),
+) -> Entry {
+    Entry {
+        iterm_session_id,
+        claude_session_id: claude_session_id.to_string(),
+        status,
+        at: OffsetDateTime::now_utc(),
+        tool,
+        background,
     }
 }
 
@@ -121,6 +135,115 @@ fn run() -> Result<()> {
 enum Action {
     Write(Status, Option<String>, u32),
     Delete,
+}
+
+/// What an action writes to the tab whose conversation this is (§2.22).
+///
+/// An ending writes `ready` rather than deleting: the tab's own `claude` is still there, and its
+/// file is the only record of which pane it is in, so a resumed conversation needs it.
+fn moved(action: &Action) -> (Status, Option<String>, u32) {
+    match action {
+        Action::Write(status, tool, background) => (*status, tool.clone(), *background),
+        Action::Delete => (Status::Ready, None, 0),
+    }
+}
+
+/// One of Claude Code's session files, `<config>/sessions/<pid>.json`, as far as §2.22 reads it.
+///
+/// **Undocumented, and measured on 2.1.357** (OQ-23). A field that goes missing finds no link,
+/// and the hook is then exactly §2.21's.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Peer {
+    pid: i32,
+    session_id: String,
+    /// The background job this process is running.
+    job_id: Option<String>,
+    /// The background job this tab's own conversation was moved to.
+    parked_job_id: Option<String>,
+}
+
+impl Peer {
+    fn from_json(text: &str) -> Option<Peer> {
+        let v: serde_json::Value = serde_json::from_str(text).ok()?;
+        Some(Peer {
+            pid: i32::try_from(v.get("pid")?.as_i64()?).ok()?,
+            session_id: string(&v, "sessionId")?.to_owned(),
+            job_id: string(&v, "jobId").map(str::to_owned),
+            parked_job_id: string(&v, "parkedJobId").map(str::to_owned),
+        })
+    }
+
+    fn read(path: &Path) -> Option<Peer> {
+        Peer::from_json(&fs::read_to_string(path).ok()?)
+    }
+}
+
+/// The background job `me` is running, if it is running one.
+///
+/// Claude Code may delete a process's session file before its `SessionEnd` hook runs, so an
+/// ending session with no file is known by `CLAUDE_JOB_DIR` instead — **unless another process
+/// still holds that job**. A nested `claude -p` inherits the variable and loses its file the same
+/// way, and would otherwise announce its working parent as `ready`.
+fn job_of(me: i32, ending: bool, job_dir: Option<&str>, peers: &[Peer]) -> Option<String> {
+    if let Some(peer) = peers.iter().find(|p| p.pid == me) {
+        return peer.job_id.clone();
+    }
+    let job = Path::new(job_dir.filter(|_| ending)?).file_name()?.to_str()?;
+    let held = peers.iter().any(|p| p.job_id.as_deref() == Some(job));
+    (!held).then(|| job.to_owned())
+}
+
+/// The tabs whose own conversation is now `job`.
+fn moved_tabs<'a>(me: i32, job: &str, peers: &'a [Peer]) -> Vec<&'a Peer> {
+    peers.iter().filter(|p| p.pid != me && p.parked_job_id.as_deref() == Some(job)).collect()
+}
+
+/// Where Claude Code keeps its session files.
+fn sessions_dir() -> Option<PathBuf> {
+    let set = |name| std::env::var_os(name).filter(|v| !v.is_empty()).map(PathBuf::from);
+    let config = set("CLAUDE_CONFIG_DIR").or_else(|| Some(set("HOME")?.join(".claude")))?;
+    Some(config.join("sessions"))
+}
+
+/// Writes this event to every tab whose conversation this session is (§2.22).
+///
+/// The tab's file is found by its owner, and **keeps that owner**: it is the tab's own `claude`
+/// whose exit has to delete it. That `claude` must itself be in a pane, which also drops a
+/// session file left behind by a process that has died.
+fn write_moved_tabs(action: &Action) {
+    let (Some(me), Some(sessions), Ok(statuses)) = (claude_pid(), sessions_dir(), status_dir())
+    else {
+        return;
+    };
+    let ending = matches!(action, Action::Delete);
+    let job_dir = std::env::var("CLAUDE_JOB_DIR").ok();
+
+    // One small read settles it for every session that is not a background one.
+    let could_be_a_job = match Peer::read(&sessions.join(format!("{me}.json"))) {
+        Some(peer) => peer.job_id.is_some(),
+        None => ending && job_dir.is_some(),
+    };
+    if !could_be_a_job {
+        return;
+    }
+    let Ok(dir) = fs::read_dir(&sessions) else {
+        return;
+    };
+    let peers: Vec<Peer> = dir.flatten().filter_map(|e| Peer::read(&e.path())).collect();
+    let Some(job) = job_of(me, ending, job_dir.as_deref(), &peers) else {
+        return;
+    };
+
+    for tab in moved_tabs(me, &job, &peers) {
+        if place(Some(tab.pid), session_of, proc_of).0 != Place::Pane {
+            continue;
+        }
+        if let Some(pane) = pane_owned_by(&statuses, &tab.session_id)
+            && let Err(e) = write(&entry(pane, &tab.session_id, moved(action)))
+        {
+            log_debug(&format!("the tab of job {job}: {e:#}"));
+        }
+    }
 }
 
 /// Where the Claude Code session that fired this hook is running, relative to the pane its
@@ -189,6 +312,11 @@ fn place(
     }
 }
 
+/// Claude Code's own pid, which it hands every hook.
+fn claude_pid() -> Option<i32> {
+    std::env::var("CLAUDE_PID").ok()?.parse().ok()
+}
+
 /// [`place`] for the process that fired this hook, logging any answer but the ordinary one —
 /// which is what answers "why has my row no status".
 ///
@@ -196,14 +324,12 @@ fn place(
 /// behind an `sh -c`, so the hook can answer nothing about itself. A Claude Code older than
 /// 2.1.214 does not set it, and gets no status.
 fn this_place() -> Place {
-    let raw = std::env::var("CLAUDE_PID").ok();
-    let claude = raw.as_deref().and_then(|s| s.parse().ok());
-    let (found, host) = place(claude, session_of, proc_of);
+    let (found, host) = place(claude_pid(), session_of, proc_of);
     if found != Place::Pane {
         let verdict = if found == Place::Elsewhere { "elsewhere" } else { "unknown" };
         log_debug(&format!(
             "{verdict}: CLAUDE_PID={} host={}",
-            raw.as_deref().unwrap_or("unset"),
+            std::env::var("CLAUDE_PID").as_deref().unwrap_or("unset"),
             host.as_deref().unwrap_or("?"),
         ));
     }
@@ -603,7 +729,7 @@ mod tests {
     }
 
     #[test]
-    fn only_a_write_asks_where_it_is() {
+    fn the_place_changes_only_a_write() {
         let write = Action::Write(Status::Ready, None, 0);
         assert_eq!(effect(&write, Place::Pane), Effect::Write);
         assert_eq!(effect(&write, Place::Elsewhere), Effect::RemoveOwn);
@@ -611,6 +737,73 @@ mod tests {
         for place in [Place::Pane, Place::Elsewhere, Place::Unknown] {
             assert_eq!(effect(&Action::Delete, place), Effect::RemoveOwn, "{place:?}");
         }
+    }
+
+    fn peer(pid: i32, session: &str, job: Option<&str>, parked: Option<&str>) -> Peer {
+        Peer {
+            pid,
+            session_id: session.to_owned(),
+            job_id: job.map(str::to_owned),
+            parked_job_id: parked.map(str::to_owned),
+        }
+    }
+
+    #[test]
+    fn a_moved_tab_is_found_by_its_job() {
+        // `/clear` gave the background process a new session id; its job is what stays.
+        let peers = [
+            peer(10, "after-clear", Some("job"), Some("job")),
+            peer(20, "tab", None, Some("job")),
+            peer(30, "other-tab", None, Some("other")),
+            peer(40, "second-tab", None, Some("job")),
+        ];
+        let job = job_of(10, false, None, &peers).unwrap();
+        let pids: Vec<i32> = moved_tabs(10, &job, &peers).iter().map(|p| p.pid).collect();
+        assert_eq!(pids, [20, 40]);
+    }
+
+    #[test]
+    fn no_job_moves_no_tab() {
+        let peers = [peer(10, "nested", None, None), peer(20, "tab", None, Some("job"))];
+        // A nested `claude -p` inherits the job's directory; while its file stands, that says no.
+        assert_eq!(job_of(10, true, Some("/jobs/job"), &peers), None);
+        assert_eq!(job_of(99, false, Some("/jobs/job"), &peers), None);
+        assert!(moved_tabs(10, "unparked", &peers).is_empty());
+    }
+
+    #[test]
+    fn an_ending_session_is_known_by_its_job_dir() {
+        let tab = peer(20, "tab", None, Some("job"));
+        let parent = peer(30, "parent", Some("job"), None);
+        let ended = [tab.clone()];
+        assert_eq!(job_of(10, true, Some("/jobs/job"), &ended).as_deref(), Some("job"));
+        assert_eq!(job_of(10, true, None, &ended), None);
+        // A nested `claude -p` ending: the job is still its parent's.
+        assert_eq!(job_of(10, true, Some("/jobs/job"), &[tab, parent]), None);
+    }
+
+    #[test]
+    fn a_session_file_parses_or_is_no_peer() {
+        assert_eq!(
+            Peer::from_json(r#"{"pid":10,"sessionId":"s","jobId":"j","status":"busy"}"#),
+            Some(peer(10, "s", Some("j"), None))
+        );
+        assert_eq!(
+            Peer::from_json(r#"{"pid":20,"sessionId":"t","parkedJobId":"j"}"#),
+            Some(peer(20, "t", None, Some("j")))
+        );
+        for text in [r#"{"sessionId":"s"}"#, r#"{"pid":10}"#, r#"{"pid":"10","sessionId":"s"}"#, "{"]
+        {
+            assert_eq!(Peer::from_json(text), None, "{text}");
+        }
+    }
+
+    #[test]
+    fn an_ended_conversation_leaves_its_tab_ready() {
+        assert_eq!(moved(&Action::Delete), (Status::Ready, None, 0));
+        let tool = Action::Write(Status::Working, Some("Bash".to_owned()), 0);
+        assert_eq!(moved(&tool), (Status::Working, Some("Bash".to_owned()), 0));
+        assert_eq!(moved(&Action::Write(Status::Ready, None, 2)), (Status::Ready, None, 2));
     }
 
     #[cfg(target_os = "macos")]

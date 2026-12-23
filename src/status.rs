@@ -347,6 +347,23 @@ pub fn remove_if_owned(iterm_session_id: &str, claude_session_id: &str) -> Resul
     Ok(())
 }
 
+/// The pane whose status file a Claude session owns, from the files in `dir` (§2.22).
+///
+/// Only a session running in its pane is ever an owner, so this answers "which pane is that
+/// session in" without asking the process. Two panes can hold one owner — a killed `claude`
+/// resumed somewhere else keeps its session id — and the newest `at` is the live one.
+pub fn pane_owned_by(dir: &Path, claude_session_id: &str) -> Option<String> {
+    fs::read_dir(dir)
+        .ok()?
+        .flatten()
+        .map(|e| e.path())
+        .filter(|path| path.extension().is_some_and(|e| e == "json"))
+        .filter_map(|path| Entry::from_json(&fs::read_to_string(path).ok()?).ok())
+        .filter(|entry| entry.claude_session_id == claude_session_id)
+        .max_by_key(|entry| entry.at)
+        .map(|entry| entry.iterm_session_id)
+}
+
 /// How long a `working` may go unrefreshed, from `OKO_STALE_AFTER`.
 ///
 /// Accepts bare seconds or a `s`/`m`/`h` suffix. An unreadable value falls back to the
@@ -749,5 +766,29 @@ mod tests {
         assert_eq!(shown_status(&store, "AAAA", later), Some(Status::Stale));
         // And the bucket moved with it, which is what makes a boundary reach the screen.
         assert_eq!(store.status_of("AAAA", later).unwrap().age, Some(Age::M10));
+    }
+
+    #[test]
+    fn a_pane_is_found_by_its_owner() {
+        let dir = scratch("owner");
+        assert_eq!(pane_owned_by(&dir.join("missing"), "tab"), None);
+
+        let put = |pane: &str, owner: &str, at: i64| {
+            let mut e = entry(Status::Ready, OffsetDateTime::from_unix_timestamp(at).unwrap());
+            e.iterm_session_id = pane.to_string();
+            e.claude_session_id = owner.to_string();
+            fs::write(file_of(&dir, pane), e.to_json().unwrap()).unwrap();
+        };
+        fs::write(dir.join("corrupt.json"), "{").unwrap();
+        put("A", "tab", 1_755_216_000);
+        put("B", "other", 1_755_216_500);
+        assert_eq!(pane_owned_by(&dir, "tab").as_deref(), Some("A"));
+        assert_eq!(pane_owned_by(&dir, "nobody"), None);
+
+        // The same owner in a second pane, later: that one is live. And whichever is read first.
+        put("C", "tab", 1_755_216_100);
+        assert_eq!(pane_owned_by(&dir, "tab").as_deref(), Some("C"));
+        put("A", "tab", 1_755_216_200);
+        assert_eq!(pane_owned_by(&dir, "tab").as_deref(), Some("A"));
     }
 }
