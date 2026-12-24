@@ -6,7 +6,7 @@ note: >
   mdview tab and Claude Code status for every tab in the window, with Enter to jump to the
   selected one.
 status: accepted
-last_updated: 2026-12-23
+last_updated: 2026-12-24
 
 phases:
   - name: "Phase 1 — transport spike: reach the iTerm2 API from Rust"
@@ -77,6 +77,11 @@ phases:
   - name: "Phase 14 — a tab whose conversation moved to the background"
     reviewed: 2026-12-23
     shipped: null
+    cut: null
+    by: null
+  - name: "Phase 15 — background work outlives a clear"
+    reviewed: 2026-12-24
+    shipped: 2026-12-24
     cut: null
     by: null
 
@@ -268,6 +273,10 @@ hooks reference on 2026-08-15, and the ones that are missing are what make a row
 | `Stop` | the turn finished; ready for the next prompt | `ready` |
 | `StopFailure` | the turn ended on an API error | `ready` |
 | `SessionEnd` | the session is over | deletes the file |
+
+**CORRECTED 2026-12-24 (Phase 15).** `/clear` has rows of its own: `SessionStart` (`clear`) writes
+`ready` **and keeps the count of background tasks the file held**, and `SessionEnd` with reason
+`clear` does nothing (§2.23).
 
 **CORRECTED 2026-10-18 (Phase 12's close-out).** The `Stop` row's gloss is no longer the
 whole story: a turn can finish with work it started still running, and "ready for the next
@@ -1502,6 +1511,9 @@ path its command line sources (observed 2026-10-18), but that path is Claude Cod
 detail, a monitor or subagent is not a shell, and the hook is told the answer in a documented
 field. And no change to `waiting`, `working` or `stale`.
 
+**CORRECTED 2026-12-24 (Phase 15).** "Every other event clears it" has one exception: a
+`SessionStart` from `/clear` keeps the count, because the work goes on running (§2.23).
+
 ### 2.21 Which pane a session is in (decision, recorded — added by Phase 13)
 
 §2.4 says "the hook script runs *inside the pane*", and takes the pane's identity from
@@ -1558,7 +1570,8 @@ under the fixed hook removes it — `src/status.rs:remove_if_owned` can only eve
 caller's own, so a real session sharing the pane is untouched. A foreign session that fires
 nothing again keeps its file until it ends; `rm ~/.oko/status/<uuid>.json` is the manual
 answer, and not worth code. **`SessionEnd` is never gated**, because an owned-only delete is
-safe from anywhere. "Unknown" deletes nothing because it is not evidence about where the
+safe from anywhere. (**CORRECTED 2026-12-24, Phase 15:** in this section's tables `SessionEnd` is
+one whose reason is not `clear`; that one does nothing, §2.23.) "Unknown" deletes nothing because it is not evidence about where the
 session is.
 
 **`C` is `CLAUDE_PID`**, which Claude Code documents as its own process id, set in hook
@@ -1672,7 +1685,8 @@ tab's `claude` wrote it, from its pane, before the move. The event is written th
 - **`SessionEnd` writes `ready` instead of deleting.** The tab's `claude` is still there and
   takes an Enter to resume. Deleting would also lose the only record of which pane it is, so a
   resumed session could never report again. On `/clear` both events write `ready`, so their
-  undocumented order does not matter.
+  undocumented order does not matter. **CORRECTED 2026-12-24 (Phase 15):** the `SessionEnd` of a
+  `/clear` now writes nothing, in a moved tab as in any other (§2.23).
 - **`SessionStart` (`fork`) still writes nothing** (§2.3). A conversation moved while idle
   keeps its `ready`, which is true; one moved mid-turn writes at its next event.
 
@@ -1694,6 +1708,52 @@ the tab was moved, which is the same missing fact.
 
 **Cost.** Only a session *elsewhere* pays: one small read, and for a background session a scan
 of `sessions/` and `~/.oko/status`, each one file per live Claude.
+
+### 2.23 Background work outlives a clear (decision, recorded — added by Phase 15)
+
+Observed 2026-12-23: a tab read `ready` for two hours while a background shell its agent had
+started was running. The human had typed `/clear`. The conversation was reset; the shell was not.
+
+**Measured 2026-12-24** (OQ-25), Claude Code 2.1.357, four sessions with a capture hook, a
+background shell in two and a background subagent and a `Monitor` in one each:
+
+- `/clear` fires `SessionEnd` (`clear`) with the old id and `SessionStart` (`clear`) with the new.
+  **Neither carries `background_tasks`.** Today the first deletes the file and the second writes
+  a `ready` with no count, so what the last `Stop` knew is lost.
+- A prompt after it: that turn's `Stop` lists the old session's shell, still `running`.
+- **No prompt after it, and the task finishes: the new session is woken** by a
+  `UserPromptSubmit` holding the task's report, and its `Stop` lists nothing. **All three kinds
+  survive the clear and do this**, which matters because the count does not say which it holds.
+- A subagent's own tool calls go on firing after the clear, under the new session id.
+
+The third is what makes keeping the count sound. It is §2.20's own argument, that the next `Stop`
+clears it and a finished task causes one, and it holds across a clear.
+
+**The rule: a `/clear` keeps the count the pane's file holds.** `SessionStart` with source
+`clear` writes `ready` with the `background` of the file it replaces, or none if there is no
+file. **`SessionEnd` with reason `clear` does nothing**, since it would delete the count before it
+is read, and a `SessionStart` follows it. The two then give the same file in either order, which
+is what `src/status.rs:remove_if_owned` was protecting (§2.4). A moved tab (§2.22) follows the
+same rule on its own file.
+
+- **Only the count is kept.** A `tool` in flight belongs to the turn that `/clear` ended.
+- **Only `clear`.** `startup` is a new process with nothing running. `resume` is not measured
+  (OQ-26) and writes no count, as now.
+- **Only what the file holds.** A clear in the middle of a turn finds a `working`, whose count is
+  zero by §2.20's rule, and reads `ready` until the next event: today's behaviour. **A background
+  subagent at work is the common way there**: its `PreToolUse` has written `working` over the
+  count, so the cleared tab reads `ready` until its next tool call or report, 28 seconds in the
+  run measured, and `working` from then on. Keeping the count through a subagent's events would
+  close that, at the price of a second exception to §2.20's rule, for a gap that ends by itself.
+
+**What is given up.** A Claude killed between the two events leaves its file, as a `kill -9` at any
+other moment does. A session *elsewhere* (§2.21) that owns a wrong file from before 0.6.0 and is
+cleared no longer deletes it, and its new id does not own it; `rm` is the answer, as there. **A
+task stopped from `/tasks` fires nothing** (§2.20), so the count it leaves too high used to go at a
+`/clear` and now lasts until the next prompt's `Stop`.
+
+**Why not count the tab's child processes.** It would need no event at all, but an MCP server and
+`caffeinate` are children too, and nothing but a command line tells them from a task.
 
 ## 3. Open questions
 
@@ -2442,6 +2502,15 @@ of `sessions/` and `~/.oko/status`, each one file per live Claude.
   `claude attach` from a shell, leaves no link in the session files. The first tab reports its
   own conversation, the second no status. Left open until Claude Code records it or someone
   wants it.
+
+- **OQ-25 — What do the hooks say about background work across a `/clear`?** **RESOLVED
+  2026-12-24, before Phase 15 was written:** nothing at the clear itself; the next `Stop` lists it;
+  and a task that finishes wakes the new session, be it a shell, a `Monitor` or a subagent, the
+  last two measured in the review round. (`background_tasks` now gives a `Monitor` the type
+  `"monitor"`, where OQ-18 found `"shell"`; the count never reads it.)
+- **OQ-26 — Does background work survive `/resume` inside a running `claude`?** *(needs
+  measurement — blocks nothing)* If it does, the tab reads `ready` until the next `Stop`, as
+  `/clear` did. Not reported by anyone.
 
 ## 4. Implementation phases
 
@@ -4764,3 +4833,75 @@ stand-in and not in an iTerm2 tab**, so the phase has no `shipped` date yet.
   removed the file. Leaving agent view took a second pair of `ctrl+c`.
 - **Not run**: a moved conversation in a real tab, seen through `oko --follow`. The tab first
   reported had been given a new session before the build was installed.
+
+### Phase 15 — background work outlives a clear
+
+*Produces the observable: **yes**. A tab cleared while a background task runs, and whose file
+holds the count, reads `background` where it now reads `ready`. The risk is a `background` that never ends, so the gate watches one
+end with nobody at the keyboard.*
+
+- **Scope — the hook, and one lookup in `src/status.rs`.** §2.23 is the design.
+  - **In `src/status.rs`, a new `background_of(dir, iterm_session_id) -> u32`**: the `background`
+    of that pane's file. No file, or one that does not parse, is `0`.
+  - **In `src/bin/oko-hook.rs`, a variant `Action::Clear`**, which `action` returns for
+    `SessionStart` with source `clear`; `startup` and `resume` stay as they are. For `SessionEnd`
+    with `reason` `clear`, `action` returns `None`; any other reason, or none, is `Delete`.
+  - **`effect` treats `Clear` as it does `Write`**, in all three places.
+  - **`moved` becomes `written(action, held: u32)`**, since both callers now use it for both:
+    `Clear` is `(Ready, None, held)`, and `Write` and `Delete` are unchanged and ignore `held`.
+    Each caller passes `background_of` for the pane it is about to write: this session's own in
+    `run`, the tab's in `write_moved_tabs`.
+  - **The prose this makes false**: `action`'s comment that every event but `Stop` clears the
+    count, and the one above `idle` that only two arms are spelled out; the documentation of
+    `Action` and of the renamed `moved`; `Entry::background`'s in `src/status.rs`, and
+    `remove_if_owned`'s account of `/clear`.
+  - **Tests**: in `oko-hook`, `a_clear_keeps_the_running_count` (`action` gives `Clear`; `written`
+    keeps `held` for it and ignores it for `Write` and `Delete`; `effect` in the three places);
+    `the_end_of_a_clear_does_nothing` (reason `clear` is no action; `other` and an absent reason
+    are `Delete`). In `src/status.rs`, `a_count_is_read_back_from_a_pane` (a count, none, no file,
+    a corrupt file). The test helper named `written` is renamed `action_writes`.
+  - **Not in scope**: OQ-26; the status file's format, `SCHEMA`, `settings_block`, which already
+    registers both events; `src/iterm/`, `src/follow.rs`, `src/ui.rs`; panex-tui.
+- **Exit gate.** Checks 1 and 2 feed the built hook by hand with `HOME` set to a fresh directory,
+  as Phase 14's do and from the same place, a Bash tool of a Claude in an iTerm2 pane.
+  1. **An ordinary tab.** `CLAUDE_PID=$CLAUDE_PID`, `TERM_SESSION_ID=w0t0p0:PANE-1`, and a
+     `PANE-1.json` that is `ready`, `background` 2, owner `old`. `SessionEnd` `clear` from `old`:
+     byte-for-byte unchanged. Then `SessionStart` `clear` from `new`: `ready`, 2, owner `new`. In
+     the other order: the same status, count and owner. From a `working` with a `tool`: `ready`, no count, no
+     tool. With no file: `ready`, no count. `SessionStart` `startup` over the count: `ready`, no
+     count. `SessionEnd` `other` from its owner: absent.
+  2. **A moved tab.** Phase 14's fixture, `PANE-1.json` holding `background` 2: `SessionEnd`
+     `clear` from `bg-1` and `SessionStart` `clear` from `bg-2`, in each order: `ready`, 2, owner
+     `tab-1`. Phase 14's checks 1–4 all still pass; its check 4 starts from a `working`, so it
+     still expects no count.
+  3. **The real thing, against the installed build**, in a pane or in Phase 14's stand-in for
+     one: a `claude` whose agent starts `sleep 40` in the background, then `/clear`, then nothing
+     typed. The file reads `ready` with `background` 1 and a new owner after the clear, and, once
+     the sleep ends, `working` and then `ready` with no count, **all with no key pressed**. A
+     second session with a `sleep 300` that is prompted after the clear: `background` 1 after that
+     turn. **0.6.0 with Phase 14 fails the first**, reading no count after the clear. A third whose
+     agent starts a `Monitor` on `sleep 30`: as the first. (A subagent would test less: its tool
+     call has already written over the count, §2.23.)
+  4. **Nothing else moved.** `oko-hook --print-settings` is unchanged; under `src/` the phase
+     touches only the two files named; `cargo test` goes from 60 / 34 / 36 to 61 / 37 / 37,
+     `src/status.rs`'s test counting in all three; clippy with `-D warnings` and
+     `spec-lint --strict .` are clean.
+- **Close-out.** `rules/claude-status.md`: the event table splits `clear` out of `SessionStart` and
+  `SessionEnd`; "Background work" states the exception; the moved tab's `SessionEnd` sentence and
+  the join's account of `/clear` are corrected; the holes gain OQ-26, the clear with a subagent at work, and that
+  a `/clear` no longer drops the count of a task stopped from `/tasks`. It is at 179/180, so it pays
+  in place or its cap rises to at most 190, and the commit says so. `rules/INDEX.md` regenerated.
+  `README.md`, §1 and `CLAUDE.md`'s observable: none needed, since `background` already means
+  this. `rules/follow-stream.md` and `rules/dashboard-ui.md`: none needed. Commit plan, on `main`:
+  the spec and its review; the hook and its tests; the rule and dates. One push.
+
+**NOTE 2026-12-24 (from running this gate). All four checks passed, and the phase is shipped**,
+ahead of Phase 14, which waits only for its check in a real tab.
+
+- **Checks 1 and 2** ran on the debug build, with Phase 14's checks 1–4 passing beside them. The
+  build before, given check 1's two events, lost the count.
+- **Check 3** ran in Phase 14's stand-in, on the installed build. The shell and the `Monitor`:
+  `ready` with 1 and a new owner after the clear, `working` 28 seconds later when the task ended,
+  then `ready` with none, no key pressed. The prompted one: 1 after its turn. In all three,
+  closing the terminal removed the file.
+- **Check 4.** Tests are 61 / 37 / 37.
