@@ -197,7 +197,8 @@ pub struct Entry {
     /// How many background tasks were running when the turn ended (§2.20).
     ///
     /// **`Stop` and `StopFailure` set it and every other event clears it** — [`tool`]'s rule
-    /// with the event changed, total for the same reason. It is only ever consulted on
+    /// with the event changed — **but for a `/clear`, which keeps it**: the conversation is
+    /// reset and the work runs on (§2.23, [`background_of`]). It is only ever consulted on
     /// `ready`, where a count above zero shows `background`; the next `Stop`, ending the turn a
     /// finished task wakes, carries the list as it is then, and so is what clears it.
     ///
@@ -330,9 +331,9 @@ pub fn write(entry: &Entry) -> Result<()> {
 
 /// Deletes a session's status file, but **only if it belongs to the Claude session asking**.
 ///
-/// `SessionEnd` and `SessionStart` both fire on `/clear`, in an order nothing documents. An
-/// unconditional delete would let the ending session erase the successor's fresh `ready`
-/// and leave the row blank until the next event. Comparing the id makes that impossible.
+/// One pane has successive sessions, and a session can name a pane it is not in, so an
+/// unconditional delete would let one erase another's live status. Comparing the id makes that
+/// impossible. A `/clear` never gets here: its `SessionEnd` does nothing (§2.23).
 pub fn remove_if_owned(iterm_session_id: &str, claude_session_id: &str) -> Result<()> {
     let path = file_of(&status_dir()?, iterm_session_id);
     let text = match fs::read_to_string(&path) {
@@ -345,6 +346,17 @@ pub fn remove_if_owned(iterm_session_id: &str, claude_session_id: &str) -> Resul
         fs::remove_file(&path).with_context(|| format!("removing {}", path.display()))?;
     }
     Ok(())
+}
+
+/// How many background tasks a pane's file in `dir` says are running (§2.23).
+///
+/// What a `/clear` carries over, since neither of its events lists them. No file, or one that
+/// does not parse, is none.
+pub fn background_of(dir: &Path, iterm_session_id: &str) -> u32 {
+    fs::read_to_string(file_of(dir, iterm_session_id))
+        .ok()
+        .and_then(|text| Entry::from_json(&text).ok())
+        .map_or(0, |entry| entry.background)
 }
 
 /// The pane whose status file a Claude session owns, from the files in `dir` (§2.22).
@@ -790,5 +802,22 @@ mod tests {
         assert_eq!(pane_owned_by(&dir, "tab").as_deref(), Some("C"));
         put("A", "tab", 1_755_216_200);
         assert_eq!(pane_owned_by(&dir, "tab").as_deref(), Some("A"));
+    }
+
+    #[test]
+    fn a_count_is_read_back_from_a_pane() {
+        let dir = scratch("count");
+        let put = |pane: &str, background: u32| {
+            let mut e = entry(Status::Ready, OffsetDateTime::UNIX_EPOCH);
+            e.background = background;
+            fs::write(file_of(&dir, pane), e.to_json().unwrap()).unwrap();
+        };
+        put("A", 2);
+        put("B", 0);
+        fs::write(file_of(&dir, "C"), "{").unwrap();
+        assert_eq!(background_of(&dir, "A"), 2);
+        assert_eq!(background_of(&dir, "B"), 0);
+        assert_eq!(background_of(&dir, "C"), 0);
+        assert_eq!(background_of(&dir, "missing"), 0);
     }
 }

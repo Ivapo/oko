@@ -33,7 +33,7 @@ use time::OffsetDateTime;
 #[path = "../status.rs"]
 mod status;
 
-use status::{Entry, Status, pane_owned_by, remove_if_owned, status_dir, write};
+use status::{Entry, Status, background_of, pane_owned_by, remove_if_owned, status_dir, write};
 
 /// The two things it does. Claude Code runs this binary; a human runs it once, to get the
 /// block to paste — so those are the only two lines that belong here.
@@ -100,7 +100,10 @@ fn run() -> Result<()> {
     let own = match iterm_session_id() {
         None => Ok(()),
         Some(pane) => match effect(&action, place) {
-            Effect::Write => write(&entry(pane, claude_session_id, moved(&action))),
+            Effect::Write => {
+                let held = background_of(&status_dir()?, &pane);
+                write(&entry(pane, claude_session_id, written(&action, held)))
+            }
             Effect::RemoveOwn => remove_if_owned(&pane, claude_session_id),
             Effect::Nothing => Ok(()),
         },
@@ -134,16 +137,21 @@ fn entry(
 /// §2.20).
 enum Action {
     Write(Status, Option<String>, u32),
+    /// A `/clear`: `ready`, with the count the file already holds. The one event that keeps
+    /// anything, because the work runs on and nothing about the clear says so (§2.23).
+    Clear,
     Delete,
 }
 
-/// What an action writes to the tab whose conversation this is (§2.22).
+/// What an action writes to a pane whose file now counts `held` background tasks.
 ///
-/// An ending writes `ready` rather than deleting: the tab's own `claude` is still there, and its
-/// file is the only record of which pane it is in, so a resumed conversation needs it.
-fn moved(action: &Action) -> (Status, Option<String>, u32) {
+/// `Delete` writes only to a moved tab (§2.22), and `ready` rather than nothing: the tab's own
+/// `claude` is still there, and its file is the only record of which pane it is in, so a resumed
+/// conversation needs it.
+fn written(action: &Action, held: u32) -> (Status, Option<String>, u32) {
     match action {
         Action::Write(status, tool, background) => (*status, tool.clone(), *background),
+        Action::Clear => (Status::Ready, None, held),
         Action::Delete => (Status::Ready, None, 0),
     }
 }
@@ -239,9 +247,11 @@ fn write_moved_tabs(action: &Action) {
             continue;
         }
         if let Some(pane) = pane_owned_by(&statuses, &tab.session_id)
-            && let Err(e) = write(&entry(pane, &tab.session_id, moved(action)))
         {
-            log_debug(&format!("the tab of job {job}: {e:#}"));
+            let held = background_of(&statuses, &pane);
+            if let Err(e) = write(&entry(pane, &tab.session_id, written(action, held))) {
+                log_debug(&format!("the tab of job {job}: {e:#}"));
+            }
         }
     }
 }
@@ -271,9 +281,11 @@ enum Effect {
 /// file an earlier build wrote wrongly: the sweep only takes files whose pane has gone.
 fn effect(action: &Action, place: Place) -> Effect {
     match (action, place) {
-        (Action::Delete, _) | (Action::Write(..), Place::Elsewhere) => Effect::RemoveOwn,
-        (Action::Write(..), Place::Pane) => Effect::Write,
-        (Action::Write(..), Place::Unknown) => Effect::Nothing,
+        (Action::Delete, _) | (Action::Write(..) | Action::Clear, Place::Elsewhere) => {
+            Effect::RemoveOwn
+        }
+        (Action::Write(..) | Action::Clear, Place::Pane) => Effect::Write,
+        (Action::Write(..) | Action::Clear, Place::Unknown) => Effect::Nothing,
     }
 }
 
@@ -392,10 +404,10 @@ fn proc_of(_pid: i32) -> Option<(i32, String)> {
 /// event clears it** (§2.12). Enumerating ten answers would leave the eleventh event to a
 /// guess; this way the rule is total by construction and stays total when a row is added.
 /// **The background count is the same rule with the event changed: `Stop` and `StopFailure`
-/// set it, every other event clears it** (§2.20).
+/// set it, every other event clears it** (§2.20) — but for [`Action::Clear`], which keeps it.
 fn action(hook_event_name: &str, event: &serde_json::Value) -> Option<Action> {
-    // Every arm below writes no tool and no background work. The two that do are spelled
-    // out on their own.
+    // Most arms below write no tool and no background work. The ones that set or keep either
+    // are spelled out on their own.
     let idle = |status| Some(Action::Write(status, None, 0));
 
     match hook_event_name {
@@ -403,7 +415,8 @@ fn action(hook_event_name: &str, event: &serde_json::Value) -> Option<Action> {
         // human "this agent is done, go prompt it" while it works. `fork` is excluded as
         // ambiguous rather than wrong — the next real event corrects it either way.
         "SessionStart" => match string(event, "source")? {
-            "startup" | "resume" | "clear" => idle(Status::Ready),
+            "startup" | "resume" => idle(Status::Ready),
+            "clear" => Some(Action::Clear),
             _ => None,
         },
 
@@ -447,6 +460,9 @@ fn action(hook_event_name: &str, event: &serde_json::Value) -> Option<Action> {
             Some(Action::Write(Status::Ready, None, background_tasks(event)))
         }
 
+        // The other half of a `/clear`. A delete here would lose the count before the
+        // `SessionStart` that follows could keep it, and that event replaces the file anyway.
+        "SessionEnd" if string(event, "reason") == Some("clear") => None,
         "SessionEnd" => Some(Action::Delete),
 
         _ => None,
@@ -578,7 +594,7 @@ mod tests {
         v
     }
 
-    fn written(name: &str, extra: serde_json::Value) -> Option<(Status, Option<String>, u32)> {
+    fn action_writes(name: &str, extra: serde_json::Value) -> Option<(Status, Option<String>, u32)> {
         match action(name, &event(name, extra)) {
             Some(Action::Write(status, tool, background)) => Some((status, tool, background)),
             _ => None,
@@ -600,7 +616,7 @@ mod tests {
     #[test]
     fn only_pre_tool_use_records_a_tool() {
         assert_eq!(
-            written("PreToolUse", serde_json::json!({ "tool_name": "Bash" })),
+            action_writes("PreToolUse", serde_json::json!({ "tool_name": "Bash" })),
             Some((Status::Working, Some("Bash".to_string()), 0))
         );
 
@@ -622,16 +638,16 @@ mod tests {
             ("StopFailure", serde_json::json!({}), Status::Ready),
         ];
         for (name, extra, status) in others {
-            assert_eq!(written(name, extra), Some((status, None, 0)), "{name}");
+            assert_eq!(action_writes(name, extra), Some((status, None, 0)), "{name}");
         }
     }
 
     #[test]
     fn only_stop_records_background_work() {
         for case in ['b', 'c', 'd'] {
-            assert_eq!(written("Stop", oq18(case)), Some((Status::Ready, None, 1)), "({case})");
+            assert_eq!(action_writes("Stop", oq18(case)), Some((Status::Ready, None, 1)), "({case})");
         }
-        assert_eq!(written("StopFailure", oq18('b')), Some((Status::Ready, None, 1)));
+        assert_eq!(action_writes("StopFailure", oq18('b')), Some((Status::Ready, None, 1)));
 
         // Every other event in the table, handed the same array — which no real one carries,
         // and which is what proves the rule is the event's and not the field's.
@@ -651,16 +667,16 @@ mod tests {
             ("Notification", notification("elicitation_complete")),
         ];
         for (name, extra) in others {
-            assert_eq!(written(name, with(extra)).map(|w| w.2), Some(0), "{name}");
+            assert_eq!(action_writes(name, with(extra)).map(|w| w.2), Some(0), "{name}");
         }
     }
 
     #[test]
     fn a_stop_with_nothing_running_is_plain_ready() {
         for case in ['a', 'e'] {
-            assert_eq!(written("Stop", oq18(case)), Some((Status::Ready, None, 0)), "({case})");
+            assert_eq!(action_writes("Stop", oq18(case)), Some((Status::Ready, None, 0)), "({case})");
         }
-        assert_eq!(written("Stop", serde_json::json!({})), Some((Status::Ready, None, 0)));
+        assert_eq!(action_writes("Stop", serde_json::json!({})), Some((Status::Ready, None, 0)));
         // Two shells running, one finished-or-unworded: only the word OQ-18 saw counts.
         let mixed = serde_json::json!({ "background_tasks": [
             {"id":"x","type":"shell","status":"running"},
@@ -668,7 +684,7 @@ mod tests {
             {"id":"z","type":"shell","status":"completed"},
             {"id":"w","type":"shell"},
         ]});
-        assert_eq!(written("Stop", mixed), Some((Status::Ready, None, 2)));
+        assert_eq!(action_writes("Stop", mixed), Some((Status::Ready, None, 2)));
     }
 
     #[test]
@@ -677,7 +693,7 @@ mod tests {
             "background_tasks": [],
             "session_crons": [{"id":"c1","cron":"30 14 18 10 *","prompt":"remind me","recurring":false}],
         });
-        assert_eq!(written("Stop", e), Some((Status::Ready, None, 0)));
+        assert_eq!(action_writes("Stop", e), Some((Status::Ready, None, 0)));
     }
 
     /// One host from §2.21's table: Claude is 100, its session leader 90, and `leader_parent`
@@ -800,10 +816,34 @@ mod tests {
 
     #[test]
     fn an_ended_conversation_leaves_its_tab_ready() {
-        assert_eq!(moved(&Action::Delete), (Status::Ready, None, 0));
+        assert_eq!(written(&Action::Delete, 0), (Status::Ready, None, 0));
         let tool = Action::Write(Status::Working, Some("Bash".to_owned()), 0);
-        assert_eq!(moved(&tool), (Status::Working, Some("Bash".to_owned()), 0));
-        assert_eq!(moved(&Action::Write(Status::Ready, None, 2)), (Status::Ready, None, 2));
+        assert_eq!(written(&tool, 0), (Status::Working, Some("Bash".to_owned()), 0));
+        assert_eq!(written(&Action::Write(Status::Ready, None, 2), 0), (Status::Ready, None, 2));
+    }
+
+    #[test]
+    fn a_clear_keeps_the_running_count() {
+        let e = event("SessionStart", serde_json::json!({ "source": "clear" }));
+        let clear = action("SessionStart", &e).unwrap();
+        assert!(matches!(clear, Action::Clear));
+        assert_eq!(written(&clear, 2), (Status::Ready, None, 2));
+        assert_eq!(written(&clear, 0), (Status::Ready, None, 0));
+        // Nothing else reads what the file held.
+        assert_eq!(written(&Action::Write(Status::Ready, None, 1), 2), (Status::Ready, None, 1));
+        assert_eq!(written(&Action::Delete, 2), (Status::Ready, None, 0));
+
+        assert_eq!(effect(&clear, Place::Pane), Effect::Write);
+        assert_eq!(effect(&clear, Place::Elsewhere), Effect::RemoveOwn);
+        assert_eq!(effect(&clear, Place::Unknown), Effect::Nothing);
+    }
+
+    #[test]
+    fn the_end_of_a_clear_does_nothing() {
+        let end = |extra| action("SessionEnd", &event("SessionEnd", extra));
+        assert!(end(serde_json::json!({ "reason": "clear" })).is_none());
+        assert!(matches!(end(serde_json::json!({ "reason": "other" })), Some(Action::Delete)));
+        assert!(matches!(end(serde_json::json!({})), Some(Action::Delete)));
     }
 
     #[cfg(target_os = "macos")]
@@ -821,7 +861,7 @@ mod tests {
 
     #[test]
     fn a_pre_tool_use_without_a_name_falls_back_to_the_ordinary_clock() {
-        assert_eq!(written("PreToolUse", serde_json::json!({})), Some((Status::Working, None, 0)));
+        assert_eq!(action_writes("PreToolUse", serde_json::json!({})), Some((Status::Working, None, 0)));
     }
 
     #[test]
