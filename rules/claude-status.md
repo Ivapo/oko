@@ -9,7 +9,7 @@ covers: >
   answers to, the status file's path and format, the identity join to a row, the two clocks
   a value ages on, which sessions are written at all, what deletes a file, and the holes that
   remain
-max_lines: 180
+max_lines: 190
 generated: 2026-08-16
 ---
 
@@ -31,7 +31,8 @@ nothing but `--print-settings` it answered `--help` by blocking in `read_to_stri
 
 | Event (matcher) | Writes |
 |---|---|
-| `SessionStart` (`startup`, `resume`, `clear`) | `ready` |
+| `SessionStart` (`startup`, `resume`) | `ready` |
+| `SessionStart` (`clear`) | `ready`, **keeping the count of background tasks the file held** |
 | `UserPromptSubmit` | `working` |
 | `PreToolUse` (`*`) | `working`, **and the tool's name** |
 | `PostToolUse` (`*`) | `working`, tool cleared |
@@ -39,7 +40,8 @@ nothing but `--print-settings` it answered `--help` by blocking in `read_to_stri
 | `Notification` (`permission_prompt`, `agent_needs_input`, `elicitation_dialog`, `elicitation_url_dialog`) | `waiting` |
 | `Notification` (`elicitation_complete`, `elicitation_response`) | `working` |
 | `Stop`, `StopFailure` | `ready`, **and the count of background tasks running** |
-| `SessionEnd` | deletes the file |
+| `SessionEnd` (reason `clear`) | nothing |
+| `SessionEnd` (any other) | deletes the file |
 
 **Every matcher is load-bearing**, and `src/bin/oko-hook.rs:action` repeats them as a
 second line of defence — it is also the *only* filter for the two `Notification` rows,
@@ -79,9 +81,9 @@ The join key is the UUID after the colon in `TERM_SESSION_ID`, then `ITERM_SESSI
 same two names in the same order as `src/iterm/watch.rs:resolve_own_session`. **With neither
 set, no file is written at all**: Terminal.app has no iTerm2 identity, and a file nothing
 can match is a file nothing can sweep. The Claude session id is not the join — it tells one
-pane's successive sessions apart, which is what makes `src/status.rs:remove_if_owned` safe
-on `/clear`, where `SessionEnd` and the successor's `SessionStart` fire in an order nothing
-documents.
+pane's successive sessions apart, which is what makes `src/status.rs:remove_if_owned` safe.
+`/clear` fires `SessionEnd` and the successor's `SessionStart` in an order nothing documents, and
+only the second does anything.
 
 **A session is a Claude tab iff this directory holds a file for it** (exact UUID match on
 `src/iterm/watch.rs:Row.session_id`), never by a process name.
@@ -115,14 +117,14 @@ one its `sessionId` owns (`src/status.rs:pane_owned_by`, newest `at` of several)
 keeps that owner**, so the tab's own exit still deletes the file. **`TERM_SESSION_ID` is not
 used**: a background process carries the id of the tab that started the *daemon*.
 
-`SessionEnd` writes `ready` there rather than deleting: the tab's `claude` is still open, and the
+`SessionEnd` (not `clear`) writes `ready` there rather than deleting: the tab's `claude` is still open, and the
 file is the only record of its pane. Claude Code may delete the process's file before that hook
 runs, so `src/bin/oko-hook.rs:job_of` falls back to `CLAUDE_JOB_DIR`, unless another process
 holds the job, which is how a nested `claude -p` ending is told apart.
 
 ## What removes a status, and what ages one out
 
-1. `SessionEnd` deletes the file, conditionally as above.
+1. `SessionEnd` deletes the file, conditionally as above, and not on `/clear`.
 2. `src/iterm/watch.rs:sweep_status` deletes any file whose session is in **no window of
    the whole `ListSessions` response** — not Oko's rows, which are window-scoped: sweeping
    against those would destroy Claude tabs' status in other windows, and two Okos would
@@ -165,7 +167,9 @@ background subagent. `src/bin/oko-hook.rs:background_tasks` counts `Stop`'s
 never reads `type` (a `Monitor` is listed as `"shell"`). A `ready` with a count above zero
 shows **`◔ background`** (`src/status.rs:Entry::shown`) — **derived, never written**, like
 `stale`, since `from_json` refuses a word it does not know and an older dashboard would drop
-the row. **`Stop` and `StopFailure` set the count; every other event clears it.** A finished
+the row. **`Stop` and `StopFailure` set the count; every other event clears it, but for a `/clear`**
+(`src/bin/oko-hook.rs:Action`), which reads it back from the file it replaces
+(`src/status.rs:background_of`): the work runs on, and neither of its events lists it. A finished
 task wakes the agent into one turn, `UserPromptSubmit` → `Stop` (OQ-19), whose list holds
 only what still runs: `background` → `working` → `background` with one fewer, or `ready`. A
 background subagent's tool calls write `working` while it works. Crons do not count.
@@ -185,7 +189,9 @@ background subagent's tool calls write `working` while it works. Crons do not co
 - Unsettled: whether Claude Code runs other tools in a batch while a permission dialog is
   open, which would let a `PostToolUse` overwrite a live `waiting`.
 - **A background task stopped from `/tasks` fires nothing**, so the row says `background`
-  until the human's next prompt, whose `Stop` lists only what still runs.
+  until the human's next prompt, whose `Stop` lists only what still runs. `/clear` keeps it too.
+- **A `/clear` while a background subagent is in a tool call** reads `ready` until its next event:
+  its `PreToolUse` had already written over the count. `/resume` is unmeasured (OQ-26).
 - **A Claude that stays in the pane's session passes** (OQ-22), so one spawned by an MCP
   server, or a pre-2.1.214 one under a newer one, could write over its parent's file.
 - **`sessions/` is undocumented**, measured on 2.1.357. If `parkedJobId` goes, a moved tab keeps
