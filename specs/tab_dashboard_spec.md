@@ -6,7 +6,7 @@ note: >
   mdview tab and Claude Code status for every tab in the window, with Enter to jump to the
   selected one.
 status: accepted
-last_updated: 2026-12-24
+last_updated: 2026-12-29
 
 phases:
   - name: "Phase 1 — transport spike: reach the iTerm2 API from Rust"
@@ -82,6 +82,11 @@ phases:
   - name: "Phase 15 — background work outlives a clear"
     reviewed: 2026-12-24
     shipped: 2026-12-24
+    cut: null
+    by: null
+  - name: "Phase 16 — a prompt that was answered"
+    reviewed: 2026-12-29
+    shipped: null
     cut: null
     by: null
 
@@ -323,6 +328,9 @@ without its full list of types being read.**
   so a denial that Claude follows with another tool call clears within one call, and one it
   follows with plain text clears at `Stop`. In between, the row says `waiting` while the
   agent works. That window is the residual lie, and it is smaller than the turn.
+  **CORRECTED 2026-12-29:** on Claude Code 2.1.358 a human's *no* ends the turn. It fires
+  `Interrupt`, which is not registered here, and no `Stop`, so the row says `waiting` until the
+  next prompt, however long that is. §2.24 measures it and closes it.
 - **A user interrupt (Esc).** `Stop` hooks "don't fire on user interrupts" and an API error
   fires `StopFailure` instead, so an interrupted turn is left saying `working` with nothing
   to correct it. **Nothing covers this**, and it is what OQ-4's staleness rule is for rather
@@ -1755,6 +1763,83 @@ task stopped from `/tasks` fires nothing** (§2.20), so the count it leaves too 
 **Why not count the tab's child processes.** It would need no event at all, but an MCP server and
 `caffeinate` are children too, and nothing but a command line tells them from a task.
 
+### 2.24 A prompt that was answered (decision, recorded — added by Phase 16)
+
+Observed 2026-12-29 in panex, which draws `oko --follow`: a tab read `waiting` for almost five
+minutes while its agent ran a command. The human had approved the command. §2.3 relies on
+`PostToolUse` to clear `waiting`, and that comes when the tool *finishes*.
+
+**Measured 2026-12-29** (OQ-27), Claude Code 2.1.358, twelve throwaway sessions in a private `tmux`
+with a capture hook on every tool, permission and turn event, and a sampler reading `<config>/sessions/<pid>.json`
+(§2.22) every 150 ms. That file has a `status`, and a `statusUpdatedAt` in milliseconds.
+
+| what the human does | the next hook | the session file's `status` |
+|---|---|---|
+| approves a command | `PostToolUse`, **when it finishes**: 21, 11 and 6 s later | `waiting` → `busy` |
+| approves one that fails | `PostToolUseFailure`, not registered, when it finishes | `waiting` → `busy` |
+| approves a subagent's command | that subagent's `PostToolUse`, 11 s later | `waiting` → `busy` |
+| approves a background subagent's command, the main turn already over | that subagent's `PostToolUse`, 9 s later | `waiting` → `busy` |
+| approves in a conversation moved with `←` | `PostToolUse`, 9 s later | the same, **in the background process's file** |
+| approves the first of two prompts open at once | none | stays `waiting` until the second is answered |
+| answers an `AskUserQuestion` | `PostToolUse`, at once | `waiting` → `busy` |
+| says *No*, or presses Esc on the prompt | `Interrupt`, not registered, and **no `Stop`** | `waiting` → `idle` |
+| the same, while a background shell runs | the same | `waiting` → `shell` |
+
+`statusUpdatedAt` was within 150 ms of the key every time, and the prompting process's file said
+`waiting` before every `Notification` came. **No hook fires on an approval**, and the reference lists none among its
+events. So the hook has nothing to run on, and only a reader can notice.
+
+**The rule: a `waiting` holds only while Claude Code's own session file says `waiting`.**
+
+- **The hook names the file.** When it writes `waiting`, it reads `<config>/sessions/<CLAUDE_PID>.json`.
+  If that says `waiting`, the status file gains `session_file`, its absolute path. **If it has a
+  `parkedJobId`, the file whose `jobId` that is (§2.22) is asked and named instead.** Where the file
+  asked does not say `waiting`, the key is absent, and the row behaves as it does today.
+- **The reader watches it**, for entries that carry the key and no others: one `stat` on the tick
+  it already wakes on, and a re-read when the mtime moved. `busy` shows `working`, `idle` shows
+  `ready` and `shell` shows `background`, all aged from `statusUpdatedAt`. **Anything else shows `waiting`**: another word, a
+  missing field, a missing or unreadable file.
+- **Nothing is written back.** Like `stale`, the answer is derived at read time. The next hook
+  replaces the file, and the key goes with it.
+- **That `working` ages on the longer clock** (§2.12): what was approved is a tool in flight.
+
+**Why the parked job is asked too.** In a moved tab two processes write `waiting` to one pane.
+About a second after the prompt appears, `agent_needs_input` fires **from the tab's own `claude`**, which has agent view
+open and whose file says `busy`; five seconds later the background process fires its own
+`permission_prompt`. Named by the first alone, the file would be missed by anyone who answers in
+between. Asking the parked job gives both events the same file, in either order. **The tab's own
+file is not a fallback there**: it also says `waiting` for a dialog of the tab's own (a live one read
+`waitingFor` `dialog open`), and closing that would clear a prompt still open in the job. Agent view
+announces *other* sessions' prompts with the same event, and one of those finds the tab's own job
+not `waiting`: no key, and today's behaviour.
+
+**Why the hook checks before it names.** Only permission prompts and `AskUserQuestion` were
+measured. An MCP elicitation may leave the file `busy`, and a reader told to watch it would
+clear a true `waiting`, sending nobody to a blocked agent. The check makes any such case today's behaviour, and
+needs no comparison of two clocks. The price is a prompt answered in the moment between Claude
+Code firing the `Notification` and the hook reading the file: that row stays `waiting`, as now.
+
+**Why the path, and not the pid.** The hook has Claude Code's environment, so it knows
+`CLAUDE_CONFIG_DIR`; the dashboard may not. And in a moved tab the hook has already worked out
+whose file it is.
+
+**This is the first time the dashboard reads a file of Claude Code's**, which §2.22 declined to
+do. There an event did fire, so the hook could do the reading. Here none does. The reader still
+learns nothing about where these files live or how a tab maps to one: it is handed one path.
+`sessions/` is undocumented, so a release that renames `status` brings back today's `waiting`.
+
+**Why not the alternatives.**
+
+- **The transcript's `call-started` line.** It appears at the approval, but not in the main transcript for a
+  subagent's command, and says nothing of a *no*. One transcript open that day was 85 MB.
+- **A process the hook leaves behind to watch.** It could write the status file itself, at the
+  price of a stray process per prompt, with its own ways to outlive its session.
+- **Registering `PostToolUseFailure` and `Interrupt`.** Both come too late or for the *no* alone,
+  and everybody would have to paste the settings block again. `Interrupt` is worth having for
+  another hole (OQ-29).
+- **Taking every status from the session file.** It would replace a documented source with an
+  undocumented one for rows that are right today.
+
 ## 3. Open questions
 
 - **OQ-1 — How does a Rust binary reach the iTerm2 API?** **RESOLVED 2026-08-14 by Phase
@@ -2511,6 +2596,23 @@ task stopped from `/tasks` fires nothing** (§2.20), so the count it leaves too 
 - **OQ-26 — Does background work survive `/resume` inside a running `claude`?** *(needs
   measurement — blocks nothing)* If it does, the tab reads `ready` until the next `Stop`, as
   `/clear` did. Not reported by anyone.
+
+- **OQ-27 — What says that a human has answered a permission prompt?** **RESOLVED 2026-12-29,
+  before Phase 16 was written: no hook; `status` in Claude Code's session file.** §2.24's table is
+  the result. Undocumented, so it is re-measured whenever an approved command reads `waiting`.
+- **OQ-28 — What does the session file say in the cases not measured?** *(needs measurement —
+  blocks nothing)* **(a)** An MCP elicitation, form and URL: it shows `waiting` as today until
+  measured. **(b)** ~~A *no* while background work runs.~~ **RESOLVED 2026-12-29, in Phase 16's
+  review round: `shell`**, as three live sessions said whose status files held a `background`
+  count. **(c)** Whether it says `waiting` while a sibling's
+  `PostToolUse` writes `working` over a live prompt, the hole §2.3 left unsettled: with two
+  subagents' prompts open it did stay `waiting`, so it could close that too.
+- **OQ-29 — Should `Interrupt` be registered?** *(design call — blocks nothing)* §2.3 records that
+  a user's Esc fires nothing. The reference now lists `Interrupt`, and 2.1.358 fired it both for a
+  refused prompt (`reason` `permission_denied`) and for an Esc in the middle of a tool (`stop`),
+  measured 2026-12-29. Registered, it would make the second read `ready` at once instead of
+  `working` until it goes stale. It needs a settings block everybody pastes again, so it is not in
+  Phase 16.
 
 ## 4. Implementation phases
 
@@ -4905,3 +5007,86 @@ ahead of Phase 14, which waits only for its check in a real tab.
   then `ready` with none, no key pressed. The prompted one: 1 after its turn. In all three,
   closing the terminal removed the file.
 - **Check 4.** Tests are 61 / 37 / 37.
+
+### Phase 16 — a prompt that was answered
+
+*Produces the observable: **yes**. A tab whose permission prompt was approved reads `working`
+while the command runs, and one whose prompt was refused reads `ready`, where both now read
+`waiting`. **The risk is clearing a `waiting` that is true**, so the gate also watches prompts
+nobody has answered.*
+
+- **Scope — the hook, and the store that reads its files.** §2.24 is the design.
+  - **In `src/status.rs`, `Entry` gains `session_file: Option<String>`**, written only when set and
+    read as optional, as `tool` is. An older dashboard ignores the key.
+  - **`answer_of(text: &str) -> Option<(Status, OffsetDateTime)>`**, pure, over a session file's
+    text: `busy` is `Working`, `idle` is `Ready`, `shell` is `Background`, with the time from
+    `statusUpdatedAt` (milliseconds). Any other word, a missing field or bad JSON is `None`.
+  - **`Entry::answered(&self, status, at) -> Entry`**: a copy with that time, no
+    `session_file`, and: for `Working`, that status, `background` 0 and a `tool` that is set, since
+    `Entry::shown` asks only whether there is one; for `Ready`, that status, 0 and no tool; for
+    `Background`, a `Ready` with `background` 1, which `shown` turns into the word.
+  - **`Store` keeps, per pane, the session file's mtime and its last answer.** `Store::refresh`
+    updates them **after its directory gate, on every call**: that gate returns early when the
+    directory has not moved, which is the case this phase is for. Only entries that are `Waiting`
+    with a `session_file` are looked at. An mtime that has not moved is not re-read; a failed
+    `stat` or read is no answer. What belongs to an entry that was replaced or removed is dropped,
+    so a second prompt in the same pane starts with none.
+  - **`Store::status_of`** shows the answered entry where there is an answer.
+  - **In `src/bin/oko-hook.rs`, `Peer` gains `waiting: bool`**, true where the file's `status` is
+    `waiting`, and **`open_prompt(me: i32, peers: &[Peer]) -> Option<i32>`**, pure: the peer to ask
+    is the one whose `job_id` is `me`'s `parked_job_id` where `me` has one, and `me` where it has
+    none; its `pid` if it is waiting, else `None`. `me` not among the peers is `None`. The file named is `sessions_dir()/<that pid>.json`.
+  - **It is looked up once per event, for a `Waiting` alone**, and handed to both callers of
+    `entry`, `run` and `write_moved_tabs`. `<CLAUDE_PID>.json` is read first, and the rest of the
+    directory only if that one has a `parkedJobId`. No `CLAUDE_PID` is `None`.
+  - **The prose this makes false**: `src/status.rs`'s module documentation, "in one direction" and
+    "two of the five statuses are derived"; `Status::Waiting`'s; `Age`'s "time since the last hook
+    fired"; `Store::refresh`'s "this is one `stat`"; `action`'s comment that the next
+    tool call is what clears a stale `waiting`; `src/iterm/watch.rs`'s on the tick being one `stat`.
+  - **Tests**: in `src/status.rs`, `a_session_file_says_how_a_prompt_was_answered` (`answer_of` on
+    `busy`, `idle`, `shell`, `waiting`, an unknown word, no `statusUpdatedAt`, not JSON);
+    `an_answered_prompt_stops_waiting` (a `Store` over two scratch files, the status directory
+    untouched between steps: `waiting`, then `busy`, then `idle`, then `shell`; the age counted from the answer;
+    the longer clock; the session file deleted: `waiting`; a new `waiting` entry: `waiting`);
+    `the_session_file_key_is_absent_when_unset`. In `oko-hook`, `only_an_open_prompt_names_its_file`
+    (`me` waiting; `me` busy; with a parked job: the job waiting, the job busy while `me` is waiting,
+    the job absent, another job waiting; `me` absent). `Peer`'s own parser test gains the new field.
+  - **Not in scope**: what is open in OQ-28, and OQ-29; `settings_block`, `SCHEMA`, `src/follow.rs`, `src/ui.rs`;
+    panex, which draws the words it is given.
+- **Exit gate.**
+  1. **The hook by hand**, with `HOME` a fresh directory, from the Bash tool of a Claude in an iTerm2
+     pane, as in Phase 14's checks. `Notification` `permission_prompt` with a session file for
+     `$CLAUDE_PID` saying `waiting`: `PANE-1.json` is `waiting` with that `session_file`. The file
+     saying `busy`, and no file: `waiting`, no key. `CLAUDE_CONFIG_DIR` set to a second directory:
+     the path is under it. `PostToolUse` after the first: `working`, no key. **A moved tab**, by
+     Phase 14's fixture with `"status":"waiting"` added to `$$.json` and `"status":"busy"` to the
+     tab's: `agent_needs_input` from `tab-1`, with `CLAUDE_PID` the pane's and
+     `TERM_SESSION_ID=w0t0p0:PANE-1`, and `permission_prompt` from `bg-1`, in each order and after
+     each event: `waiting`, the key names `$$.json`, owner `tab-1`. The first again with `$$.json`
+     saying `busy`, and the tab's own file once `busy` and once `waiting`: no key. Every run exits 0 and prints nothing.
+  2. **The real thing, against the installed build**, in a throwaway iTerm2 tab with `oko --follow`
+     running: a `claude --permission-mode default` told to run
+     `python3 -c "import time; time.sleep(30)"` in the foreground.
+     (a) Left unanswered for 60 seconds: `waiting` throughout, once it appears. (b) Approved:
+     `working` within 1 second, and until the command ends. (c) Refused with Esc: `ready` within
+     1 second, with nothing typed. (d) Two subagents with that prompt each, both prompts open and both
+     approved within 30 seconds, before either command can end: approving one leaves `waiting`,
+     approving both gives `working`. (e) In a tab moved with `←`, the prompt opened, and
+     approved **once the row reads `waiting` and within 5 seconds of the prompt appearing**: `working`
+     within 1 second. A row that never read `waiting` tested nothing, and is run again. **The build
+     before fails (b), (c) and (e).**
+  3. **panex shows (b)**, restarted so that it runs the installed `oko`, with no change to panex.
+  4. **Nothing else moved.** `oko-hook --print-settings` is unchanged; under `src/` only the two
+     files named, and comments in `src/iterm/watch.rs`; `cargo test` goes from 61 / 37 / 37 to
+     64 / 41 / 40, `src/status.rs`'s three counting in all three; clippy with `-D warnings` and
+     `spec-lint --strict .` are clean.
+- **Close-out.** `rules/claude-status.md`: the opening claim that Oko never reads Claude Code, the
+  file's format, what ages a status, and the holes: the refused permission goes, "a user interrupt
+  fires nothing" is corrected, and what is open in OQ-28, and OQ-29, come. It is at 185/190, so it pays in place or its cap rises to
+  at most 200, and the commit says so. `rules/dashboard-ui.md`: the tick is no longer one `stat`;
+  it is at its cap, so it pays in place. `rules/INDEX.md` regenerated. `README.md`: "Two things
+  nothing reports" loses the refusal, and the setup section's "the two cases nothing reports at all"
+  is corrected with it. `rules/follow-stream.md`, §1 and `CLAUDE.md`'s observable:
+  none needed, since every word keeps its meaning. Commit plan, on `main`: the spec and its review;
+  the code and its tests; the rules, README and dates. One push. Installing replaces the hook every
+  open Claude session runs, so it waits until the owner says nothing important is running.
