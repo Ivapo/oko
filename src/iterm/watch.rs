@@ -17,9 +17,10 @@
 //!
 //! The status column has no subscription to hang on, because it comes from a directory of
 //! files rather than from iTerm2. It rides the tick this loop already wakes on: one `stat`
-//! of `~/.oko/status`, a re-read only when the mtime moved, and one comparison of the
-//! merged view — which is also the only thing that can notice a `working` going stale, since
-//! ageing writes no file and fires nothing.
+//! of `~/.oko/status` and one of the session file of each tab waiting on a human (§2.24), a
+//! re-read only when an mtime moved, and one comparison of the merged view — which is also the
+//! only thing that can notice a `working` going stale, since ageing writes no file and fires
+//! nothing.
 
 use std::collections::{HashMap, HashSet};
 use std::io::Write;
@@ -549,9 +550,9 @@ impl Watcher {
                 }
             }
 
-            // The status directory, on the same tick. One `stat`, and a re-read only when
-            // the mtime moved — **not** the polling OQ-3 ruled out, which is about iTerm2's
-            // API and still pushes.
+            // The status directory, on the same tick. One `stat`, one more per open prompt, and
+            // a re-read only when an mtime moved — **not** the polling OQ-3 ruled out, which is
+            // about iTerm2's API and still pushes.
             self.status.refresh();
 
             match self.client.next_notification() {

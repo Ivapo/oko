@@ -3,7 +3,9 @@
 //! One file per iTerm2 session at `~/.oko/status/<iterm-uuid>.json`, written by
 //! `src/bin/oko-hook.rs` and read by `src/iterm/watch.rs`. The coupling is one directory of
 //! small files, in one direction: Claude Code decides when a hook runs and runs it, and
-//! never knows Oko exists.
+//! never knows Oko exists. **One file is read the other way**: no hook fires when a human
+//! answers a prompt, so a `waiting` names Claude Code's own session file and [`Store`] watches
+//! it until it says something else (§2.24).
 //!
 //! **A session is a Claude tab iff this directory holds a file for its iTerm2 session id**
 //! (OQ-2). Staleness is a property of the *status value*, never of that identity — a stale
@@ -15,7 +17,8 @@
 //! expires on, and [`Age`] is what every status wears to say how long it has been true.
 //!
 //! **Two of the five statuses are derived at read time and never written**: `stale`, from the
-//! clock, and `background`, from [`Entry::background`] on a `ready` (§2.20). The file only
+//! clock, and `background`, from [`Entry::background`] on a `ready` (§2.20). An answered
+//! `waiting` is derived too, and shows any of the other four (§2.24). The file only
 //! ever says `working`, `waiting` or `ready`, which is what keeps an older dashboard reading
 //! a newer hook's file.
 //! **`#![allow(dead_code)]` is the cost of having no lib target.** These modules are
@@ -58,7 +61,8 @@ pub enum Status {
     /// The agent is doing something.
     Working,
     /// The agent is blocked on a human. **Never goes stale** — §1's own example is an agent
-    /// that has been waiting twenty minutes, so ageing it out would delete the answer.
+    /// that has been waiting twenty minutes, so ageing it out would delete the answer. What
+    /// ends one is the next hook, or the session file saying it was answered (§2.24).
     Waiting,
     /// The turn is over and nothing it started is still running; ready for the next prompt.
     /// Legitimately hours old.
@@ -116,7 +120,8 @@ impl Status {
 
 /// How long a status has been saying what it says, in buckets (§2.11).
 ///
-/// **One clock with one meaning**: time since the last hook fired, which is the same
+/// **One clock with one meaning**: time since the status became true, which is when the last
+/// hook fired or, for an answered prompt, when it was answered (§2.24). It is the same
 /// subtraction staleness makes. Read across the five statuses it stays coherent — how long
 /// you have been blocking it, how long since it last did anything, how long you have been
 /// ignoring it, how long since the last credible signal, how long it has left work running
@@ -204,6 +209,12 @@ pub struct Entry {
     ///
     /// [`tool`]: Entry::tool
     pub background: u32,
+    /// Claude Code's own session file, on a `waiting` whose prompt it said was open (§2.24).
+    ///
+    /// Absolute, and named by the hook, which knows where these files live and whose it is;
+    /// the reader is only ever handed one path. Absent means nothing can say the prompt was
+    /// answered but the next hook.
+    pub session_file: Option<String>,
 }
 
 impl Entry {
@@ -236,6 +247,20 @@ impl Entry {
         Shown { status, age: Age::bucket(age) }
     }
 
+    /// This `waiting`, once [`answer_of`] says its prompt was answered (§2.24).
+    ///
+    /// A `working` here is an approved tool in flight, so it takes the longer clock, and
+    /// [`shown`](Self::shown) asks only whether there is a tool. `background` is a `ready` with
+    /// work running, and nothing says how much: one is enough to show the word.
+    fn answered(&self, status: Status, at: OffsetDateTime) -> Entry {
+        let (status, tool, background) = match status {
+            Status::Working => (Status::Working, Some("approved".to_owned()), 0),
+            Status::Background => (Status::Ready, None, 1),
+            status => (status, None, 0),
+        };
+        Entry { status, at, tool, background, session_file: None, ..self.clone() }
+    }
+
     fn to_json(&self) -> Result<String> {
         let status = self
             .status
@@ -255,6 +280,9 @@ impl Entry {
         // The same, at zero: nothing running is the common case, and the absence is it.
         if self.background > 0 {
             value["background"] = self.background.into();
+        }
+        if let Some(path) = &self.session_file {
+            value["session_file"] = serde_json::Value::String(path.clone());
         }
         Ok(value.to_string())
     }
@@ -284,8 +312,31 @@ impl Entry {
                 .and_then(serde_json::Value::as_u64)
                 .and_then(|n| u32::try_from(n).ok())
                 .unwrap_or(0),
+            session_file: v
+                .get("session_file")
+                .and_then(serde_json::Value::as_str)
+                .map(str::to_owned),
         })
     }
+}
+
+/// What Claude Code's session file says became of a prompt, and since when (§2.24).
+///
+/// **`None` is "still waiting", and it is the answer to everything not measured**: the word
+/// `waiting` itself, any other word, a missing field, a half-written file. The file is
+/// undocumented, so a release that changes it has to fail towards the human being asked.
+/// `shell` is an idle session with background work running.
+fn answer_of(text: &str) -> Option<(Status, OffsetDateTime)> {
+    let v: serde_json::Value = serde_json::from_str(text).ok()?;
+    let status = match v.get("status")?.as_str()? {
+        "busy" => Status::Working,
+        "idle" => Status::Ready,
+        "shell" => Status::Background,
+        _ => return None,
+    };
+    let millis = v.get("statusUpdatedAt")?.as_i64()?;
+    let at = OffsetDateTime::from_unix_timestamp_nanos(i128::from(millis) * 1_000_000).ok()?;
+    Some((status, at))
 }
 
 /// `~/.oko`, absolute — everything Oko writes lives under it.
@@ -424,8 +475,16 @@ pub struct Store {
     /// the first successful read, so a directory that does not exist yet is retried.
     mtime: Option<SystemTime>,
     entries: HashMap<String, Entry>,
+    /// The session files being watched, by pane: one per `waiting` entry that names one.
+    prompts: HashMap<String, Prompt>,
     stale_after: Duration,
     tool_stale_after: Duration,
+}
+
+/// A watched session file: its mtime when it was last read, and what it said (§2.24).
+struct Prompt {
+    mtime: SystemTime,
+    answer: Option<(Status, OffsetDateTime)>,
 }
 
 impl Store {
@@ -436,16 +495,30 @@ impl Store {
     /// The same store over a named directory, so the mtime gate and the sweep can be driven
     /// without a `$HOME` to point at.
     pub fn in_dir(dir: PathBuf, stale_after: Duration, tool_stale_after: Duration) -> Store {
-        Store { dir, mtime: None, entries: HashMap::new(), stale_after, tool_stale_after }
+        Store {
+            dir,
+            mtime: None,
+            entries: HashMap::new(),
+            prompts: HashMap::new(),
+            stale_after,
+            tool_stale_after,
+        }
     }
 
-    /// Re-reads the directory, but only when its mtime moved.
+    /// Re-reads whatever moved: the directory, and the session file of each open prompt.
     ///
     /// **Not the polling OQ-3 ruled out** — that answer is about iTerm2's API, which still
-    /// pushes. This is one `stat` against a local directory on a tick the watcher already
-    /// wakes on, and a filesystem-notification crate would be a dependency and a second
-    /// event source for no gain a stopwatch can see.
+    /// pushes. This is one `stat` against a local directory, and one more per tab that is
+    /// waiting on a human, on a tick the watcher already wakes on; a filesystem-notification
+    /// crate would be a dependency and a second event source for no gain a stopwatch can see.
+    ///
+    /// The prompts come second and on every call: an answer moves nothing in the directory.
     pub fn refresh(&mut self) {
+        self.refresh_entries();
+        self.refresh_prompts();
+    }
+
+    fn refresh_entries(&mut self) {
         let Ok(mtime) = fs::metadata(&self.dir).and_then(|m| m.modified()) else {
             // No directory yet: no hook has ever run. Keep nothing rather than keeping stale
             // entries, so a deleted directory empties the column.
@@ -474,14 +547,40 @@ impl Store {
             }
         }
         self.mtime = Some(mtime);
+        // An answer belongs to the entry it was read for: a later prompt in the same pane is a
+        // new one, and starts unanswered.
+        self.prompts.retain(|id, _| entries.get(id) == self.entries.get(id));
         self.entries = entries;
+    }
+
+    fn refresh_prompts(&mut self) {
+        self.prompts.retain(|id, _| self.entries.contains_key(id));
+        for (id, entry) in &self.entries {
+            let Some(path) = entry.session_file.as_ref().filter(|_| entry.status == Status::Waiting)
+            else {
+                continue;
+            };
+            // The mtime is taken before the read, so a write between the two is read next time.
+            let Ok(mtime) = fs::metadata(path).and_then(|m| m.modified()) else {
+                self.prompts.remove(id);
+                continue;
+            };
+            if self.prompts.get(id).is_some_and(|p| p.mtime == mtime) {
+                continue;
+            }
+            let answer = fs::read_to_string(path).ok().and_then(|text| answer_of(&text));
+            self.prompts.insert(id.clone(), Prompt { mtime, answer });
+        }
     }
 
     /// The status to show for a session, `None` when it is not a Claude tab.
     pub fn status_of(&self, iterm_session_id: &str, now: OffsetDateTime) -> Option<Shown> {
-        self.entries
-            .get(iterm_session_id)
-            .map(|e| e.shown(now, self.stale_after, self.tool_stale_after))
+        let entry = self.entries.get(iterm_session_id)?;
+        let shown = |e: &Entry| e.shown(now, self.stale_after, self.tool_stale_after);
+        Some(match self.prompts.get(iterm_session_id).and_then(|p| p.answer) {
+            Some((status, at)) => shown(&entry.answered(status, at)),
+            None => shown(entry),
+        })
     }
 
     /// Deletes every status file whose session is not in `live`.
@@ -523,6 +622,7 @@ mod tests {
             at,
             tool: None,
             background: 0,
+            session_file: None,
         }
     }
 
@@ -718,6 +818,7 @@ mod tests {
             at: OffsetDateTime::now_utc(),
             tool: None,
             background: 0,
+            session_file: None,
         };
         fs::write(file_of(dir, iterm), entry.to_json().unwrap()).unwrap();
     }
@@ -819,5 +920,91 @@ mod tests {
         assert_eq!(background_of(&dir, "B"), 0);
         assert_eq!(background_of(&dir, "C"), 0);
         assert_eq!(background_of(&dir, "missing"), 0);
+    }
+
+    #[test]
+    fn the_session_file_key_is_absent_when_unset() {
+        let at = OffsetDateTime::from_unix_timestamp(1_755_216_000).unwrap();
+        let mut e = entry(Status::Waiting, at);
+        assert!(!e.to_json().unwrap().contains("session_file"));
+        e.session_file = Some("/x/sessions/10.json".to_owned());
+        assert_eq!(Entry::from_json(&e.to_json().unwrap()).unwrap(), e);
+    }
+
+    #[test]
+    fn a_session_file_says_how_a_prompt_was_answered() {
+        let at = OffsetDateTime::from_unix_timestamp_nanos(1_798_557_137_994_000_000).unwrap();
+        // The fields as Claude Code 2.1.358 writes them, among a dozen others.
+        let said = |word: &str| {
+            answer_of(&format!(
+                r#"{{"pid":10,"sessionId":"s","status":"{word}","statusUpdatedAt":1798557137994}}"#
+            ))
+        };
+        assert_eq!(said("busy"), Some((Status::Working, at)));
+        assert_eq!(said("idle"), Some((Status::Ready, at)));
+        assert_eq!(said("shell"), Some((Status::Background, at)));
+        for word in ["waiting", "thinking", ""] {
+            assert_eq!(said(word), None, "{word}");
+        }
+        for text in [r#"{"status":"busy"}"#, r#"{"statusUpdatedAt":1798557137994}"#, "{", ""] {
+            assert_eq!(answer_of(text), None, "{text}");
+        }
+    }
+
+    #[test]
+    fn an_answered_prompt_stops_waiting() {
+        let dir = scratch("prompt");
+        let session = scratch("prompt-session").join("10.json");
+        let now = OffsetDateTime::from_unix_timestamp(1_798_557_600).unwrap();
+        let minutes = |n: u64| Duration::from_secs(n * 60);
+        // Each write moves the mtime by hand: two in one tick of the clock would look like one.
+        let mut writes = 0;
+        let mut say = |word: &str, at: OffsetDateTime| {
+            let millis = at.unix_timestamp() * 1000;
+            fs::write(&session, format!(r#"{{"status":"{word}","statusUpdatedAt":{millis}}}"#))
+                .unwrap();
+            writes += 1;
+            let file = fs::File::options().write(true).open(&session).unwrap();
+            file.set_modified(SystemTime::UNIX_EPOCH + Duration::from_secs(writes)).unwrap();
+        };
+        let ask = |at: OffsetDateTime| {
+            let mut e = entry(Status::Waiting, at);
+            e.iterm_session_id = "AAAA".to_owned();
+            e.session_file = Some(session.to_str().unwrap().to_owned());
+            fs::write(file_of(&dir, "AAAA"), e.to_json().unwrap()).unwrap();
+        };
+        let mut store = Store::in_dir(dir.clone(), SHORT, LONG);
+        let mut shown = |now| {
+            store.refresh();
+            store.status_of("AAAA", now).unwrap()
+        };
+
+        say("waiting", now - minutes(40));
+        ask(now - minutes(40));
+        assert_eq!(shown(now), Shown { status: Status::Waiting, age: Some(Age::M30) });
+
+        // From here nothing touches the status directory: only the session file moves.
+        say("busy", now - minutes(20));
+        // Twenty minutes is past the shorter clock, so this is the longer one, and it is
+        // counted from the answer rather than from the prompt.
+        assert_eq!(shown(now), Shown { status: Status::Working, age: Some(Age::M10) });
+        assert_eq!(shown(now + minutes(26)).status, Status::Stale);
+        say("idle", now);
+        assert_eq!(shown(now), Shown { status: Status::Ready, age: None });
+        say("shell", now);
+        assert_eq!(shown(now), Shown { status: Status::Background, age: None });
+
+        // A file that has gone answers nothing.
+        fs::remove_file(&session).unwrap();
+        assert_eq!(shown(now).status, Status::Waiting);
+
+        // The next prompt in this pane does not inherit the last one's answer.
+        say("busy", now);
+        assert_eq!(shown(now).status, Status::Working);
+        say("waiting", now);
+        ask(now);
+        let moved = SystemTime::UNIX_EPOCH + Duration::from_secs(1);
+        fs::File::open(&dir).unwrap().set_modified(moved).unwrap();
+        assert_eq!(shown(now), Shown { status: Status::Waiting, age: None });
     }
 }

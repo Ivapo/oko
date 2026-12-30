@@ -93,6 +93,7 @@ fn run() -> Result<()> {
     // A delete is of this session's own file or of nothing, which is safe from anywhere
     // (§2.21), so the place never changes what it does here. It asks for §2.22's sake.
     let place = this_place();
+    let prompt = prompt_file(&action);
 
     // With no iTerm2 identity — Claude Code in Terminal.app, say — there is no pane of its own
     // to write to, and a file nothing can match is one nothing can sweep (OQ-4). A moved tab is
@@ -102,14 +103,14 @@ fn run() -> Result<()> {
         Some(pane) => match effect(&action, place) {
             Effect::Write => {
                 let held = background_of(&status_dir()?, &pane);
-                write(&entry(pane, claude_session_id, written(&action, held)))
+                write(&entry(pane, claude_session_id, written(&action, held), prompt.clone()))
             }
             Effect::RemoveOwn => remove_if_owned(&pane, claude_session_id),
             Effect::Nothing => Ok(()),
         },
     };
     if place == Place::Elsewhere {
-        write_moved_tabs(&action);
+        write_moved_tabs(&action, prompt.as_deref());
     }
     own
 }
@@ -118,6 +119,7 @@ fn entry(
     iterm_session_id: String,
     claude_session_id: &str,
     (status, tool, background): (Status, Option<String>, u32),
+    session_file: Option<String>,
 ) -> Entry {
     Entry {
         iterm_session_id,
@@ -126,6 +128,7 @@ fn entry(
         at: OffsetDateTime::now_utc(),
         tool,
         background,
+        session_file,
     }
 }
 
@@ -159,7 +162,7 @@ fn written(action: &Action, held: u32) -> (Status, Option<String>, u32) {
 /// One of Claude Code's session files, `<config>/sessions/<pid>.json`, as far as §2.22 reads it.
 ///
 /// **Undocumented, and measured on 2.1.357** (OQ-23). A field that goes missing finds no link,
-/// and the hook is then exactly §2.21's.
+/// and the hook is then exactly §2.21's. `status` was measured on 2.1.358 (OQ-27).
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct Peer {
     pid: i32,
@@ -168,6 +171,8 @@ struct Peer {
     job_id: Option<String>,
     /// The background job this tab's own conversation was moved to.
     parked_job_id: Option<String>,
+    /// It has a prompt, or a dialog of its own, open in front of a human (§2.24).
+    waiting: bool,
 }
 
 impl Peer {
@@ -178,6 +183,7 @@ impl Peer {
             session_id: string(&v, "sessionId")?.to_owned(),
             job_id: string(&v, "jobId").map(str::to_owned),
             parked_job_id: string(&v, "parkedJobId").map(str::to_owned),
+            waiting: string(&v, "status") == Some("waiting"),
         })
     }
 
@@ -206,6 +212,44 @@ fn moved_tabs<'a>(me: i32, job: &str, peers: &'a [Peer]) -> Vec<&'a Peer> {
     peers.iter().filter(|p| p.pid != me && p.parked_job_id.as_deref() == Some(job)).collect()
 }
 
+/// The process whose session file says there is a prompt open, for a `waiting` that `me`
+/// writes (§2.24).
+///
+/// A moved tab's `claude` announces its job's prompt before the job does, and its own file says
+/// `busy`. So where there is a parked job, **that one alone is asked**: the tab's file also says
+/// `waiting` for a dialog of its own, and closing that must not clear the job's prompt.
+fn open_prompt(me: i32, peers: &[Peer]) -> Option<i32> {
+    let own = peers.iter().find(|p| p.pid == me)?;
+    let asked = match &own.parked_job_id {
+        Some(job) => peers.iter().find(|p| p.job_id.as_ref() == Some(job))?,
+        None => own,
+    };
+    asked.waiting.then_some(asked.pid)
+}
+
+/// The session file a `waiting` names, so the dashboard can see the prompt answered: no hook
+/// fires when it is.
+///
+/// `None` for any other status, and for a prompt that no file says is open, which then waits for
+/// the next hook. The check is what keeps a kind of prompt never measured from being cleared
+/// while it is still open.
+fn prompt_file(action: &Action) -> Option<String> {
+    let Action::Write(Status::Waiting, ..) = action else {
+        return None;
+    };
+    let (me, sessions) = (claude_pid()?, sessions_dir()?);
+    let own = Peer::read(&sessions.join(format!("{me}.json")))?;
+    let peers = if own.parked_job_id.is_some() { peers_in(&sessions)? } else { vec![own] };
+    let path = sessions.join(format!("{}.json", open_prompt(me, &peers)?));
+    std::path::absolute(path).ok()?.to_str().map(str::to_owned)
+}
+
+/// Every session file that parses.
+fn peers_in(sessions: &Path) -> Option<Vec<Peer>> {
+    let dir = fs::read_dir(sessions).ok()?;
+    Some(dir.flatten().filter_map(|e| Peer::read(&e.path())).collect())
+}
+
 /// Where Claude Code keeps its session files.
 fn sessions_dir() -> Option<PathBuf> {
     let set = |name| std::env::var_os(name).filter(|v| !v.is_empty()).map(PathBuf::from);
@@ -218,7 +262,7 @@ fn sessions_dir() -> Option<PathBuf> {
 /// The tab's file is found by its owner, and **keeps that owner**: it is the tab's own `claude`
 /// whose exit has to delete it. That `claude` must itself be in a pane, which also drops a
 /// session file left behind by a process that has died.
-fn write_moved_tabs(action: &Action) {
+fn write_moved_tabs(action: &Action, prompt: Option<&str>) {
     let (Some(me), Some(sessions), Ok(statuses)) = (claude_pid(), sessions_dir(), status_dir())
     else {
         return;
@@ -234,10 +278,9 @@ fn write_moved_tabs(action: &Action) {
     if !could_be_a_job {
         return;
     }
-    let Ok(dir) = fs::read_dir(&sessions) else {
+    let Some(peers) = peers_in(&sessions) else {
         return;
     };
-    let peers: Vec<Peer> = dir.flatten().filter_map(|e| Peer::read(&e.path())).collect();
     let Some(job) = job_of(me, ending, job_dir.as_deref(), &peers) else {
         return;
     };
@@ -249,7 +292,8 @@ fn write_moved_tabs(action: &Action) {
         if let Some(pane) = pane_owned_by(&statuses, &tab.session_id)
         {
             let held = background_of(&statuses, &pane);
-            if let Err(e) = write(&entry(pane, &tab.session_id, written(action, held))) {
+            let prompt = prompt.map(str::to_owned);
+            if let Err(e) = write(&entry(pane, &tab.session_id, written(action, held), prompt)) {
                 log_debug(&format!("the tab of job {job}: {e:#}"));
             }
         }
@@ -430,8 +474,8 @@ fn action(hook_event_name: &str, event: &serde_json::Value) -> Option<Action> {
         )),
 
         // A tool finished, or a prompt was submitted, or auto mode denied a call and the
-        // agent runs on. `PreToolUse` above is also what bounds the deny path: nothing fires
-        // when a *human* answers no, so the next tool call is what clears a stale `waiting`.
+        // agent runs on. Nothing here fires when a *human* answers a prompt, yes or no: the
+        // `waiting` names a file that says so instead (§2.24, [`prompt_file`]).
         // `PostToolUse` is what clears the tool, which is the whole of "not in flight".
         "UserPromptSubmit" | "PostToolUse" | "PermissionDenied" => idle(Status::Working),
 
@@ -761,7 +805,28 @@ mod tests {
             session_id: session.to_owned(),
             job_id: job.map(str::to_owned),
             parked_job_id: parked.map(str::to_owned),
+            waiting: false,
         }
+    }
+
+    #[test]
+    fn only_an_open_prompt_names_its_file() {
+        let open = |peer: Peer| Peer { waiting: true, ..peer };
+        // An ordinary tab, or the background process itself: its own file, if that says so.
+        assert_eq!(open_prompt(10, &[open(peer(10, "s", None, None))]), Some(10));
+        assert_eq!(open_prompt(10, &[peer(10, "s", None, None)]), None);
+        assert_eq!(open_prompt(20, &[open(peer(20, "b", Some("j"), None))]), Some(20));
+
+        // A moved tab: its job's file, and never its own.
+        let tab = || peer(10, "s", None, Some("j"));
+        let job = || peer(20, "b", Some("j"), None);
+        assert_eq!(open_prompt(10, &[tab(), open(job())]), Some(20));
+        assert_eq!(open_prompt(10, &[open(tab()), job()]), None);
+        assert_eq!(open_prompt(10, &[open(tab())]), None);
+        let other = open(peer(30, "o", Some("k"), None));
+        assert_eq!(open_prompt(10, &[tab(), job(), other]), None);
+
+        assert_eq!(open_prompt(10, &[open(peer(11, "s", None, None))]), None);
     }
 
     #[test]
@@ -807,6 +872,10 @@ mod tests {
         assert_eq!(
             Peer::from_json(r#"{"pid":20,"sessionId":"t","parkedJobId":"j"}"#),
             Some(peer(20, "t", None, Some("j")))
+        );
+        assert_eq!(
+            Peer::from_json(r#"{"pid":10,"sessionId":"s","status":"waiting"}"#),
+            Some(Peer { waiting: true, ..peer(10, "s", None, None) })
         );
         for text in [r#"{"sessionId":"s"}"#, r#"{"pid":10}"#, r#"{"pid":"10","sessionId":"s"}"#, "{"]
         {
