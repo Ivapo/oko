@@ -6,7 +6,7 @@ note: >
   mdview tab and Claude Code status for every tab in the window, with Enter to jump to the
   selected one.
 status: accepted
-last_updated: 2026-12-29
+last_updated: 2026-12-30
 
 phases:
   - name: "Phase 1 — transport spike: reach the iTerm2 API from Rust"
@@ -5090,3 +5090,14 @@ nobody has answered.*
   none needed, since every word keeps its meaning. Commit plan, on `main`: the spec and its review;
   the code and its tests; the rules, README and dates. One push. Installing replaces the hook every
   open Claude session runs, so it waits until the owner says nothing important is running.
+
+**NOTE 2026-12-30 (from running this gate). Checks 1 and 4 passed. Check 2 ran against a stand-in
+and not in an iTerm2 tab, and check 3 has not run**, so the phase has no `shipped` date yet.
+
+- **Check 1** ran on the debug build and again on the installed one. **Check 4**: tests are
+  64 / 41 / 40.
+- **Check 2's stand-in**: real `claude` 2.1.358 sessions and the debug hook, under a copy of `tmux`
+  named `iTermServer-t`, which §2.21's rule takes for a pane, and a small reader over `Store`
+  polling every 100 ms in place of `oko --follow`. (a) unanswered for 20 seconds: `waiting`
+  throughout; (b), (c) and (e): the row changed within 0.15 seconds of the key.
+- **Not run**: (d), two prompts open at once, on this build; anything in a real tab or in panex.

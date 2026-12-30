@@ -59,8 +59,8 @@ Each carries **how long it has said so** — nothing under five minutes, then `>
 long you have been ignoring it. Buckets rather than a live counter, so a dashboard that sits
 in a tab all day redraws a handful of times, not once a second.
 
-`stale` is the honest answer to a case nothing reports: pressing Esc to interrupt a turn
-fires no hook at all, so the last thing Oko heard was `working`. After
+`stale` is the honest answer to a case Oko is not told about: pressing Esc to interrupt a turn
+fires no hook it listens to, so the last thing Oko heard was `working`. After
 `OKO_STALE_AFTER` (default 10 minutes) the row stops claiming it. `waiting`, `ready` and
 `background` never go stale — an agent that has been waiting twenty minutes is exactly the
 thing you want to see, `ready` is legitimately hours old, and so is a dev server left running.
@@ -121,8 +121,8 @@ clone.
 Every registration in that block is load-bearing, and two of the matchers are there to stop
 the dashboard *lying* — `Notification` fires an `idle_prompt` a minute after every turn,
 and `SessionStart` fires on auto-compaction in the middle of one. See
-[`rules/claude-status.md`](rules/claude-status.md) for the whole vocabulary, and for the two
-cases nothing reports at all.
+[`rules/claude-status.md`](rules/claude-status.md) for the whole vocabulary, and for the
+cases it does not cover.
 
 The hook writes one small file per pane under `~/.oko/status/`, prints nothing, and exits 0
 whatever happens — it cannot make itself visible in your session. Set `OKO_HOOK_DEBUG=1` to
@@ -225,10 +225,11 @@ sits outside that group, which is why such a row reads `hx` and can be given a f
 `claude` because a status file exists for its session, not because of anything a process is
 called.
 
-**Two things nothing reports, and Oko does not pretend otherwise.** A *human* denying a
-permission fires no event — the row reads `waiting` until the agent's next tool call or the
-end of the turn, whichever comes first. And an Esc interrupt fires nothing at all, which is
-what `◌ stale` is for.
+**One thing Oko is not told, and it does not pretend otherwise.** An Esc in the middle of a turn
+fires no hook it listens to, which is what `◌ stale` is for. Answering a permission prompt fires
+none either, but there Oko watches Claude Code's own session file while the row says `waiting`,
+so a yes reads `working` and a no reads `ready` at once. That file is undocumented: if a release
+changes it, an approved command reads `waiting` until it ends.
 
 ## Diagnostics
 
@@ -257,7 +258,7 @@ Oko was built spec-first, and the documents are part of the repo rather than an 
   it. [`iterm-api.md`](rules/iterm-api.md) is the one worth reading if you want to talk to
   iTerm2 yourself: the endpoint, the authorization dance, the join key, and the measured
   latencies. [`claude-status.md`](rules/claude-status.md) has the full hook vocabulary and
-  the cases nothing reports.
+  the cases it does not cover.
 
 `CLAUDE.md` describes the workflow; it points at a methodology that lives outside this repo,
 so those paths will not resolve for you.

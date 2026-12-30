@@ -105,9 +105,9 @@ only for sessions not already known (`src/iterm/watch.rs:rescan`). The watcher w
 `Enter` is served, not how fast the table refreshes.
 
 The status column has no subscription to hang on, coming from a directory rather than from
-iTerm2, so it rides that same tick: one `stat` of `~/.oko/status`, and a re-read only when
-the mtime moved (`src/status.rs:Store::refresh`). One `stat` against a local directory is
-not the polling the design ruled out, which was about iTerm2's API.
+iTerm2, so it rides that same tick: one `stat` of `~/.oko/status`, one of the session file of each
+tab `waiting` on a human, and a re-read only when an mtime moved (`src/status.rs:Store::refresh`).
+A local `stat` is not the polling the design ruled out, which was about iTerm2's API.
 
 **One comparison decides every redraw** (`src/iterm/watch.rs:emit_if_changed`): the merged
 view — shape, variables, name and status together — is rebuilt each tick and emitted only

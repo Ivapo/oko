@@ -9,15 +9,15 @@ covers: >
   answers to, the status file's path and format, the identity join to a row, the two clocks
   a value ages on, which sessions are written at all, what deletes a file, and the holes that
   remain
-max_lines: 190
+max_lines: 200
 generated: 2026-08-16
 ---
 
 # Claude status
 
 **The coupling is one directory of small files, in one direction.** Claude Code decides
-when a hook runs and runs it; Oko never queries Claude Code and Claude Code never knows Oko
-exists.
+when a hook runs and runs it, and never knows Oko exists. Oko reads one thing back: the session
+file of a tab whose prompt is open ("An answered prompt", below).
 
 ## The hook
 
@@ -72,8 +72,9 @@ moves the directory's mtime.
     {"iterm_session_id":"F79BC…","claude_session_id":"…","status":"working","at":"…Z"}
     {…,"status":"working","at":"…Z","tool":"Bash"}      ← PreToolUse only
     {…,"status":"ready","at":"…Z","background":1}       ← Stop with work running
+    {…,"status":"waiting","at":"…Z","session_file":"/…/sessions/123.json"}   ← prompt open
 
-`tool` and `background` are **absent** rather than null or zero when there is none, so every
+`tool`, `background` and `session_file` are **absent** rather than null or zero when there is none, so every
 file Phase 3 wrote still reads: `src/status.rs:Entry::from_json` takes them through optional
 accessors, not the required-field closure the other four use.
 
@@ -130,7 +131,8 @@ holds the job, which is how a nested `claude -p` ending is told apart.
    against those would destroy Claude tabs' status in other windows, and two Okos would
    delete each other's files continuously. **Buried sessions count as alive.** It runs in
    `rescan`, the only place a closing tab produces an event, and covers a `kill -9`.
-3. `working` older than its threshold renders `◌ stale`. **`waiting`, `ready` and
+3. An answered prompt ends a `waiting`, below. The file is not rewritten.
+4. `working` older than its threshold renders `◌ stale`. **`waiting`, `ready` and
    `background` never age** — an agent waiting twenty minutes is the answer the product
    exists to give, and `ready` is legitimately hours old.
 
@@ -150,7 +152,7 @@ because the field is consulted only on `working`, and the other statuses never a
 same instant staleness does and that rung can never render; off it, a long build legibly
 climbs `>5m` → `>10m` → `>30m` first. The ladder itself (`src/status.rs:Age`) is `None` under
 five minutes, then `>5m`, `>10m`, `>30m`, `>1h`, and every status carries it — one clock with
-one meaning, `now - at`. Buckets rather than seconds because a live counter would redraw the
+one meaning, `now - at`, or since the answer for an answered prompt. Buckets rather than seconds because a live counter would redraw the
 table every second forever.
 
 **One tool slot, and it degrades off.** Parallel calls mean the first `PostToolUse` clears
@@ -174,15 +176,21 @@ task wakes the agent into one turn, `UserPromptSubmit` → `Stop` (OQ-19), whose
 only what still runs: `background` → `working` → `background` with one fewer, or `ready`. A
 background subagent's tool calls write `working` while it works. Crons do not count.
 
+## An answered prompt
+
+**No hook fires when a human answers a prompt**, and the next one comes when the tool ends. Claude
+Code's session file does say: `waiting`, then `busy`, `idle` or `shell`. So a hook writing `waiting`
+names that file in `session_file`, **only if it says `waiting` then** (`src/bin/oko-hook.rs:prompt_file`):
+its own, or in a moved tab its parked job's and never the tab's (`src/bin/oko-hook.rs:open_prompt`).
+`src/status.rs:Store::refresh` watches it: `busy` shows `working` on the longer clock, `idle` `ready`,
+`shell` `background` (`src/status.rs:answer_of`). **Anything else stays `waiting`**, a missing file too.
+
 ## Holes, stated
 
-- **A human denying a permission fires nothing.** `PermissionDenied` is auto mode's denial;
-  `PostToolUseFailure` needs a tool that ran. The bound is `PreToolUse` — documented order
-  `PreToolUse` → `PermissionRequest` → `PostToolUse` — so a denial followed by another tool
-  call clears within one call, and one followed by plain text clears at `Stop`. In between
-  the row says `waiting` while the agent works.
-- **A user interrupt fires nothing.** `Stop` does not fire on one and an API error fires
-  `StopFailure` instead, so the row is left saying `working`. Staleness covers it.
+- **A user interrupt fires `Interrupt`, which is not registered** (OQ-29), and no `Stop`, so the row
+  is left saying `working`. Staleness covers it.
+- **A prompt whose file did not say `waiting`** when the hook looked has no `session_file`, and waits for
+  the next hook. MCP elicitations are unmeasured (OQ-28).
 - `PermissionRequest` was rejected for `waiting`: it fires whenever a call needs a decision,
   including auto-approved ones, and a row flashing `waiting` on every tool call is noise.
   `Notification`'s ~6 s delay is treated as a filter instead.
@@ -194,6 +202,7 @@ background subagent's tool calls write `working` while it works. Crons do not co
   its `PreToolUse` had already written over the count. `/resume` is unmeasured (OQ-26).
 - **A Claude that stays in the pane's session passes** (OQ-22), so one spawned by an MCP
   server, or a pre-2.1.214 one under a newer one, could write over its parent's file.
-- **`sessions/` is undocumented**, measured on 2.1.357. If `parkedJobId` goes, a moved tab keeps
-  its last status, usually a false `ready`; look there first.
+- **`sessions/` is undocumented**, measured on 2.1.358. If `parkedJobId` goes, a moved tab keeps
+  its last status, usually a false `ready`; if `status` goes, an approved command reads `waiting`
+  until it ends. Look there first.
 - **A tab displaying some other background session** reports its own conversation (OQ-24).
